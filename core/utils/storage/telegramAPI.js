@@ -1,5 +1,6 @@
 /**
  * Telegram API 封装类
+ * (EdgeOne: parse JSON body instead of relying on Response.ok)
  */
 export class TelegramAPI {
     constructor(botToken, proxyUrl = '') {
