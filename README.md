@@ -60,7 +60,10 @@
 - **不支持 Cloudflare R2 绑定**（`env.img_r2` 会被适配层移除）、D1 绑定、Cloudflare Cache API 与 Cron Trigger。
   - 如果原 CF 部署用的是 R2 绑定渠道：请在 S3 渠道中改填 R2 的 S3 Endpoint（`https://<accountid>.r2.cloudflarestorage.com`）、Region、Bucket、AccessKeyId、SecretAccessKey，并按需开启 Path-Style / 填写 CDN 域名。
   - 如果原部署用的是 Telegram / Discord / S3 / WebDAV 等凭据配置在 KV 设置里的渠道：迁移设置后即可继续使用。
-- Edge Functions 限制：代码包 ≤ 5MB、请求体约 5MB（实测 4.9MB 正常、5.8MB 返回 545）。前端已打补丁：直传阈值 **4.5MB**，非 S3 渠道分片大小 **4.5MB**（S3 因分片暂存 KV 保持 900KB），分片并发 4（`scripts/patch-frontend-edgeone.mjs`，构建时自动执行）。
+- Edge Functions 限制：代码包 ≤ 5MB、请求体约 5MB（实测 4.9MB 正常、5.8MB 返回 545）。前端已打补丁：直传阈值 **4.5MB**，非 S3 渠道分片大小 **4.5MB**（S3 因分片暂存 KV 保持 900KB），分片并发 **6**（`scripts/patch-frontend-edgeone.mjs`，构建时自动执行）。
+- 性能说明：
+  - 首页构建时补齐了首屏优化：背景/Logo 替换为 WebP（背景 1.8MB→约 170KB、Logo 182KB→28KB）；`index.html` 首个内联 bootstrap 后注入预加载脚本，与 `/api/userConfig`、`/api/auth/sessionCheck`（以及登录态下的 `/api/channels`）并行预取关键 JS/CSS 和首屏图片；补丁产物统一追加 `?v=<sha1前8位>` 版本参数，配合静态资源长缓存可安全更新。
+  - Telegram 渠道：EdgeOne 边缘函数直连 `api.telegram.org` 会超时（各端口/IP 实测均不可达），需保留 Cloudflare Worker（或同类境外反代）`tg.yongshizhen.com` 中转；中转会带来约 0.6–1s 的握手开销，单请求延迟主要来自该段网络。响应头 `x-relay-*` 与 `?timing=1` 的 `Server-Timing`（`tg-worker`/`tg-send`）可用于定位。若想彻底去掉中转，需改用 S3/R2 等 EO 可直连的存储渠道。
 - 已知限制（与上游移植版一致）：去重扫描（dedup）在 EdgeOne 下不做实际对象读取；CF 缓存清理在 EdgeOne 下为空实现；没有 Cron，过期清理依赖访问后台列表触发或手动调用清理接口。
 
 ---
@@ -150,7 +153,7 @@ npm run build
 edge-functions/[[default]].js   唯一 EdgeOne 函数入口（catch-all），转发到 deploy/edgeone/index.js
 deploy/edgeone/                 EdgeOne 适配层：index.js 路由表、env.js 运行时兼容、kv.js KV 兼容、s3.js 轻量 S3 客户端、cache.js 缓存旁路
 core/                           业务逻辑（由上游 functions/ 改名，处理函数命名由 onRequest* 改为 handle*）
-frontend-dist/                  前端构建产物（已打入 4.5MB 分片补丁与上游更新提示脚本）
+frontend-dist/                  前端构建产物（已打入 4.5MB 分片补丁、首屏预加载/WebP 资源与上游更新提示脚本）
 scripts/patch-frontend-edgeone.mjs  前端补丁 + 生成 SPA 回退页（部署构建时运行）
 scripts/migrate-cf-kv.mjs       CF KV → EdgeOne KV 迁移脚本
 scripts/upstream-sync.mjs       上游更新检测/抓取辅助脚本（维护用）
