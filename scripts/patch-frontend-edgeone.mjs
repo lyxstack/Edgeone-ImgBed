@@ -288,15 +288,24 @@ const TOKEN = computeToken();
             const h = hashOf(cssMap, id);
             if (h) extra.push(`var c=document.createElement('link');c.rel='preload';c.as='style';c.href='/css/${id}.${h}.css';head.appendChild(c);`);
         }
-        const preloadScript = `<script data-cfasync="false" id="entry-preload">(function(){try{var b=window.__siteEntryBootstrap=window.__siteEntryBootstrap||{};if(!b.sessionCheck){b.sessionCheck=fetch('/api/auth/sessionCheck',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():Promise.reject(new Error('session '+r.status))});}var head=document.head;var lg=document.createElement('link');lg.rel='preload';lg.as='image';lg.href='${logo}';head.appendChild(lg);var p=location.pathname;if(p==='/'||p==='/index.html'){var im=document.createElement('link');im.rel='preload';im.as='image';im.href=document.documentElement.classList.contains('dark')?'${bgDark}':'${bgLight}';head.appendChild(im);${extra.join('')}}}catch(e){}})();</script>`;
+        const preloadScript = `<script data-cfasync="false" id="entry-preload">(function(){try{var b=window.__siteEntryBootstrap=window.__siteEntryBootstrap||{};if(!b.sessionCheck){b.sessionCheck=fetch('/api/auth/sessionCheck',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():Promise.reject(new Error('session '+r.status))});}if(b.sessionCheck){b.sessionCheck.then(function(d){if(d&&d.valid&&!b.channelsPrefetched){b.channelsPrefetched=1;fetch('/api/channels',{credentials:'same-origin'}).catch(function(){})}}).catch(function(){})}var head=document.head;var lg=document.createElement('link');lg.rel='preload';lg.as='image';lg.href='${logo}';head.appendChild(lg);var p=location.pathname;if(p==='/'||p==='/index.html'){var im=document.createElement('link');im.rel='preload';im.as='image';im.href=document.documentElement.classList.contains('dark')?'${bgDark}':'${bgLight}';head.appendChild(im);${extra.join('')}}}catch(e){}})();</script>`;
         const current = readFileSync(INDEX_HTML_PATH, 'utf8');
         const PRELOAD_RE = /<script data-cfasync="false" id="entry-preload">[\s\S]*?<\/script>/;
         if (current.includes('</head>')) {
             const cleaned = current.replace(PRELOAD_RE, '');
-            const next = cleaned.replace('</head>', () => `${preloadScript}</head>`);
+            // 放在 <head> 开头内联脚本之后、样式表之前：内联脚本要等前面的 CSS 加载完才会执行，
+            // 提前到样式表前面，preload/预取才能在 HTML 解析一开始就发出（不再等 300ms 的 CSSOM）。
+            const boot = cleaned.match(/<script data-cfasync="false">[\s\S]*?<\/script>/);
+            let next;
+            if (boot) {
+                const at = boot.index + boot[0].length;
+                next = cleaned.slice(0, at) + preloadScript + cleaned.slice(at);
+            } else {
+                next = cleaned.replace('</head>', () => `${preloadScript}</head>`);
+            }
             if (next !== current) {
                 writeFileSync(INDEX_HTML_PATH, next);
-                console.log('index.html: 已写入首屏资源 preload（logo / 背景壁纸 / 783 chunk）');
+                console.log('index.html: 已写入首屏资源 preload（sessionCheck / 渠道 / logo / 背景壁纸 / 首页 chunk）');
             }
         } else {
             console.warn('index.html: 找不到 </head>，跳过 preload 注入');
