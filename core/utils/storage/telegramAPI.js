@@ -41,12 +41,17 @@ export class TelegramAPI {
             body: formData
         });
         console.log('Telegram API response:', response.status, response.statusText);
-        if (!response.ok) {
-            throw new Error(`Telegram API error: ${response.status} ${response.statusText}`);
+        // 直接解析响应体判断 ok：部分边缘运行时（如 EdgeOne）在代理响应上的 response.ok 不可靠
+        const responseText = await response.text();
+        let responseData;
+        try {
+            responseData = JSON.parse(responseText);
+        } catch {
+            throw new Error(`Telegram API non-JSON response (HTTP ${response.status}): ${responseText.slice(0, 200)}`);
         }
-
-        // 解析响应数据
-        const responseData = await response.json();
+        if (!responseData || responseData.ok !== true) {
+            throw new Error(`Telegram API error: ${response.status} ${responseData?.description || response.statusText || 'unknown'}`);
+        }
 
         return responseData;
     }
