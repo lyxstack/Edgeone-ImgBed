@@ -1,6 +1,6 @@
 /**
  * Telegram API 封装类
- * (EdgeOne: parse JSON body instead of relying on Response.ok)
+ * (EdgeOne 兼容：手工 multipart、解析响应体判断 ok)
  */
 export class TelegramAPI {
     constructor(botToken, proxyUrl = '') {
@@ -24,22 +24,31 @@ export class TelegramAPI {
      * @returns {Promise<Object>} API响应结果
      */
     async sendFile(file, chatId, functionName, functionType, caption = '', fileName = '') {
-        const formData = new FormData();
-
-        formData.append('chat_id', chatId);
-        if (fileName) {
-            formData.append(functionType, file, fileName);
-        } else {
-            formData.append(functionType, file);
-        }
-        if (caption) {
-            formData.append('caption', caption);
-        }
+        // 手工拼接 multipart/form-data：EdgeOne 等边缘运行时在 fetch(FormData) 时不会自动补 Content-Type，
+        // 会导致 Telegram 返回 "there is no photo in the request"。
+        const boundary = '----ImgBedBoundary' + Math.random().toString(16).slice(2) + Date.now().toString(16);
+        const encoder = new TextEncoder();
+        const chunks = [];
+        const pushField = (name, value) => {
+            chunks.push(encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`));
+        };
+        const pushFile = async (name, blob, filename) => {
+            const type = (blob && blob.type) || 'application/octet-stream';
+            const safeName = String(filename || 'file').replace(/["\r\n]/g, '_');
+            chunks.push(encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${safeName}"\r\nContent-Type: ${type}\r\n\r\n`));
+            chunks.push(new Uint8Array(await blob.arrayBuffer()));
+            chunks.push(encoder.encode('\r\n'));
+        };
+        pushField('chat_id', chatId);
+        await pushFile(functionType, file, fileName || (file && file.name) || 'file');
+        if (caption) pushField('caption', caption);
+        chunks.push(encoder.encode(`--${boundary}--\r\n`));
+        const body = new Blob(chunks, { type: `multipart/form-data; boundary=${boundary}` });
 
         const response = await fetch(`${this.baseURL}/${functionName}`, {
             method: 'POST',
-            headers: this.defaultHeaders,
-            body: formData
+            headers: { ...this.defaultHeaders, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+            body,
         });
         console.log('Telegram API response:', response.status, response.statusText);
         // 直接解析响应体判断 ok：部分边缘运行时（如 EdgeOne）在代理响应上的 response.ok 不可靠
