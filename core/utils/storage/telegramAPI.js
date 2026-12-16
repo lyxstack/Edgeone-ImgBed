@@ -42,7 +42,7 @@ export class TelegramAPI {
         });
         console.log('Telegram API response:', response.status, response.statusText);
         if (!response.ok) {
-            throw new Error(`Telegram API error: ${response.statusText}`);
+            throw new Error(`Telegram API error: ${response.status} ${response.statusText}`);
         }
 
         // 解析响应数据
