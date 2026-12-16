@@ -97,6 +97,31 @@ async function finishImport(db, env) {
   }
 }
 
+/**
+ * 清理导入期间的暂存分块键（import@c@*）。
+ * 分批并发删除，单条失败不影响其它键。
+ */
+async function cleanupImportStageKeys(db) {
+  let deleted = 0;
+  try {
+    const listed = await db.list({ prefix: IMPORT_CHUNK_PREFIX, limit: 1000 });
+    const keys = (listed?.keys || [])
+      .map((item) => item?.name)
+      .filter((name) => typeof name === 'string' && name.startsWith(IMPORT_CHUNK_PREFIX));
+    const CONCURRENCY = 24;
+    for (let i = 0; i < keys.length; i += CONCURRENCY) {
+      const slice = keys.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(
+        slice.map((key) => db.delete(key).then(() => true).catch(() => false)),
+      );
+      deleted += results.filter(Boolean).length;
+    }
+  } catch (e) {
+    console.warn('[import] cleanup stage keys failed:', e?.message || e);
+  }
+  return deleted;
+}
+
 // CORS 跨域响应头
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -147,11 +172,12 @@ export async function handlePost(context) {
     // 验证请求体
     const { type, data } = body;
     
-    if (!type || !['files', 'settings'].includes(type)) {
-      return errorResponse('type must be "files" or "settings"', 400);
+    if (!type || !['files', 'settings', 'index'].includes(type)) {
+      return errorResponse('type must be "files", "settings" or "index"', 400);
     }
     
-    if (!data || typeof data !== 'object') {
+    // type=index 为迁移脚本专用的分块索引直写协议（records/chunkId/finalMeta 放在顶层字段）
+    if (type !== 'index' && (!data || typeof data !== 'object')) {
       return errorResponse('data must be an object', 400);
     }
 
@@ -241,18 +267,77 @@ export async function handlePost(context) {
 
       // 设置分块是导入流程的最后一步：此时收尾，把备份里没有的残留记录删掉，
       // 让本地的 KV/索引与备份完全一致（整库覆盖）。
-      const finalize = await finishImport(db, env);
+      // 大库迁移时客户端会传 deferFinalize: true，改为由客户端分批直写索引分块
+      // （见 type=index），避免一次性重建全部索引超出 EdgeOne 函数单次执行上限。
+      const finalize = body.deferFinalize === true ? null : await finishImport(db, env);
       return jsonResponse({
         success: true,
         restoredCount,
         failedCount,
         errors: errors.length > 0 ? errors.slice(0, 10) : undefined,
+        ...(body.deferFinalize === true ? { deferredFinalize: true } : {}),
         ...(finalize
           ? {
               importedCount: finalize.importedCount,
               deletedStaleCount: finalize.deletedStaleCount,
             }
           : {}),
+      });
+    } else if (type === 'index') {
+      // 客户端分批直写最终索引分块（迁移脚本专用，大库导入时使用）：
+      // 每批只写入一个 manage@index_N 分块；最后一批携带 finalMeta 写元数据、
+      // 清理旧的多余分块，并可顺带清理导入暂存键。
+      const chunkId = Number(body.chunkId);
+      if (!Number.isInteger(chunkId) || chunkId < 0 || chunkId > 100000) {
+        return errorResponse('index 分块需要合法的非负整数 chunkId', 400);
+      }
+      if (!Array.isArray(body.records)) {
+        return errorResponse('index 分块需要 records 数组', 400);
+      }
+      const cleanChunk = body.records
+        .filter((r) => r && typeof r.id === 'string' && r.id && r.metadata && typeof r.metadata === 'object')
+        .map((r) => ({ id: r.id, metadata: cleanPersistedMetadata(r.metadata) }));
+      await db.put(`manage@index_${chunkId}`, JSON.stringify(cleanChunk));
+
+      const meta = body.finalMeta && typeof body.finalMeta === 'object' ? body.finalMeta : null;
+      let cleanedStageKeys = 0;
+      if (meta) {
+        let oldChunkCount = 0;
+        try {
+          const oldMetaStr = await db.get('manage@index@meta');
+          if (oldMetaStr) oldChunkCount = Number(JSON.parse(oldMetaStr).chunkCount) || 0;
+        } catch {
+          oldChunkCount = 0;
+        }
+        const newChunkCount = Number(meta.chunkCount) || (chunkId + 1);
+        for (let i = newChunkCount; i < Math.min(oldChunkCount, newChunkCount + 100); i += 1) {
+          try {
+            await db.delete(`manage@index_${i}`);
+          } catch {
+            // 忽略
+          }
+        }
+        const fullMeta = {
+          lastUpdated: Date.now(),
+          totalCount: Number(meta.totalCount) || 0,
+          totalSizeMB: Number(meta.totalSizeMB) || 0,
+          channelStats: meta.channelStats && typeof meta.channelStats === 'object' ? meta.channelStats : {},
+          lastOperationId: null,
+          chunkCount: newChunkCount,
+          chunkSize: Number(meta.chunkSize) || 5000,
+        };
+        await db.put('manage@index@meta', JSON.stringify(fullMeta));
+      }
+      if (body.cleanupImport === true) {
+        cleanedStageKeys = await cleanupImportStageKeys(db);
+      }
+      return jsonResponse({
+        success: true,
+        restoredCount: 1,
+        chunkId,
+        indexedCount: cleanChunk.length,
+        finalized: !!meta,
+        ...(meta ? { cleanedStageKeys } : {}),
       });
     }
 
