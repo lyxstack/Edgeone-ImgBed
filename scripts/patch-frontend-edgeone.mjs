@@ -1,8 +1,12 @@
 /**
- * 前端分片参数补丁（EdgeOne 1MB 请求体限制）
+ * 前端分片参数补丁（EdgeOne 请求体 / KV 限制）
  *
  * CloudFlare-ImgBed 前端默认按 16MB 分片、20MB 以下整包直传。
- * EdgeOne 边缘函数的请求体上限是 1MB，必须在浏览器侧改小分片，否则 >1MB 的图会在进函数前被 413。
+ * EdgeOne 适配需要改两处参数：
+ *   1. 分片大小 900KB：分片数据要先落到 KV（单值上限 1MB），所以分片不能更大；
+ *   2. 整包直传阈值 4.5MB：实测边缘函数请求体 4.9MB 可正常处理、5.8MB 返回 545。
+ *      低于 4.5MB 的图片一次请求直传（不会再走分片、也不会出现「分块上传完成，正在合并文件」提示），
+ *      只有超过 4.5MB 的大图才走分片。
  *
  * 运行：node scripts/patch-frontend-edgeone.mjs
  * 幂等：重复执行不会破坏文件。
@@ -18,15 +22,23 @@ const JS_DIR = join(ROOT, 'frontend-dist', 'js');
 
 // 900000 字节 ≈ 0.86MB，给 multipart 字段与头部留出余量
 const CHUNK_BYTES = '900000';
+// 整包直传阈值（文件字节数）：4.5MB，实测请求体上限约 5MB，留出表单字段余量
+const DIRECT_BYTES = '4500000';
+// 分片并发数（上游为 3）
+const UPLOAD_CONCURRENCY = '4';
 
 /**
  * 上游每次发版都会重算 chunk 哈希，文件名不固定，所以这里按内容定位：
  * 找同时含「discord 分片大小」和「整包直传阈值」的那个 chunk。
- * 未打过补丁时是 9437184 / 20971520，打过之后是 900000，两种都要能认出来。
+ * 未打过补丁时是 9437184 / 20971520；旧补丁是 900000 / 900000；当前补丁是 900000 / 4500000。
  */
 function findBundle() {
     const raw = ['"discord"===o?9437184:16777216', 'const i=20971520;e.file.size>i'];
-    const patched = [`"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`, `const i=${CHUNK_BYTES};e.file.size>i`];
+    const patched = [
+        `"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`,
+        `const i=${DIRECT_BYTES};e.file.size>i`,
+        'const i=900000;e.file.size>i',
+    ];
     const hits = [];
     for (const name of readdirSync(JS_DIR)) {
         if (!name.endsWith('.js')) continue;
@@ -50,10 +62,14 @@ const PRELINK_TITLE_METHOD = 'titleHref(){return this.userConfig?.logoLink||""},
 const DUP_TITLE = PRELINK_TITLE_METHOD + PRELINK_TITLE_METHOD;
 
 const REPLACEMENTS = [
-    // 分片大小：discord 9MB / 其它 16MB -> 统一 900KB
+    // 分片大小：discord 9MB / 其它 16MB -> 统一 900KB（分片要落 KV，KV 单值上限 1MB）
     ['"discord"===o?9437184:16777216', `"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`],
-    // 整包直传阈值：20MB -> 900KB（超过就走分片）
-    ['const i=20971520;e.file.size>i', `const i=${CHUNK_BYTES};e.file.size>i`],
+    // 整包直传阈值：20MB -> 4.5MB（超过才走分片，实测 EdgeOne 请求体约 5MB 上限）
+    ['const i=20971520;e.file.size>i', `const i=${DIRECT_BYTES};e.file.size>i`],
+    // 旧补丁迁移：整包直传阈值 900KB -> 4.5MB
+    ['const i=900000;e.file.size>i', `const i=${DIRECT_BYTES};e.file.size>i`],
+    // 分片并发数：3 -> 4（固定数量的 worker 循环取下一片）
+    ['const y=3,b=new Array(s).fill(0)', `const y=${UPLOAD_CONCURRENCY},b=new Array(s).fill(0)`],
     // Logo 跳转：上游只有首页头部传了 useConfigLink，其余页面永远跳默认 GitHub。
     // 这里去掉 useConfigLink 限制，只要后台配置了 logoLink 就一律使用它。
     ['this.useConfigLink&&this.userConfig?.logoLink', 'this.userConfig?.logoLink'],

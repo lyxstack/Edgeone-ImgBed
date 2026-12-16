@@ -70,17 +70,8 @@ export async function handleChunkMerge(context) {
         }
         context.fileExpiresAt = expiry.expiresAt;
 
-        // 检查分块上传状态
-        const chunkStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-
-        // 输出初始状态摘要
-        const initialStatusSummary = chunkStatuses.reduce((acc, chunk) => {
-            acc[chunk.status] = (acc[chunk.status] || 0) + 1;
-            return acc;
-        }, {});
-        console.log(`Initial chunk status summary: ${JSON.stringify(initialStatusSummary)}`);
-
-        // 开始合并处理
+        // 开始合并处理（分片状态在 handleChannelBasedMerge 内统一读取一次，
+        // 这里不再重复遍历 KV 读取每个分片状态，减少合并延迟）
         return await startMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
 
     } catch (error) {
@@ -211,16 +202,16 @@ async function handleChannelBasedMerge(context, uploadId, totalChunks, originalF
 
         console.log(`Chunk status summary: ${JSON.stringify(statusSummary)}`);
 
-        // 如果有失败的分块，尝试重试
+        // 如果有失败的分块，尝试重试并重新检查状态；无失败分片时直接使用上面已读取的状态
         if (failedChunks.length > 0) {
             console.log(`Retrying ${failedChunks.length} failed chunks...`);
             // 同步重试（await）
             await retryFailedChunks(context, failedChunks, uploadChannel);
-        }
 
-        // 重新检查状态
-        const updatedStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-        completedChunks = updatedStatuses.filter(chunk => chunk.status === 'completed');
+            // 重新检查状态
+            const updatedStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
+            completedChunks = updatedStatuses.filter(chunk => chunk.status === 'completed');
+        }
 
         // 最终检查是否所有分块都完成
         if (completedChunks.length !== totalChunks) {

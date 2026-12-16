@@ -160,20 +160,21 @@ export async function handleChunkUpload(context) {
             timeoutThreshold: uploadStartTime + 60000 // 1分钟超时阈值
         };
 
-        // 立即保存分块记录和数据，设置过期时间
+        // 立即保存分块记录，设置过期时间。
+        // 只有「分块暂存 KV」的 S3 模式需要落盘原始数据；其它渠道（Telegram 等）在本请求内同步上传，
+        // KV 仅需保存状态与结果，省掉一次约 900KB 的大值写入（EdgeOne KV 单值上限 1MB，大值写入很慢）。
         const { usingD1 } = checkDatabaseConfig(env);
-        await db.put(chunkKey, usingD1 ? '' : chunkData, {
+        const stagedS3 = isStagedS3Upload(env, uploadChannel) && !usingD1;
+        await db.put(chunkKey, stagedS3 ? chunkData : '', {
             metadata: initialChunkMetadata,
             expirationTtl: 3600 // 1小时过期
         });
 
         // 同步上传分块到存储端，添加超时保护
-        // EdgeOne 模式：S3 multipart 要求每个 part ≥ 5MB，而边缘函数请求体只有 1MB，
-        // 因此改为「分块留在 KV，合并时一次性 PutObject」，避免 EntityTooSmall。
-        if (isStagedS3Upload(env, uploadChannel) && !usingD1) {
+        if (stagedS3) {
             await markChunkStoredInKv(db, chunkKey, chunkData, initialChunkMetadata, chunkData.byteLength);
         } else {
-            await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, usingD1 ? chunkData : undefined);
+            await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
         }
 
         return createResponse(JSON.stringify({
@@ -257,17 +258,22 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
     const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
     const UPLOAD_TIMEOUT = 180000; // 3分钟超时
 
+    let timeoutTimer;
     try {
         // 设置超时 Promise
         const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new Error('Upload timeout')), UPLOAD_TIMEOUT);
+            timeoutTimer = setTimeout(() => reject(new Error('Upload timeout')), UPLOAD_TIMEOUT);
         });
 
         // 执行实际上传
         const uploadPromise = uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
 
-        // 竞速执行
-        await Promise.race([uploadPromise, timeoutPromise]);
+        // 竞速执行（结束后清理定时器，避免边缘函数被 180s 的空定时器拖住）
+        try {
+            await Promise.race([uploadPromise, timeoutPromise]);
+        } finally {
+            clearTimeout(timeoutTimer);
+        }
 
     } catch (error) {
         console.error(`Chunk ${chunkIndex} upload failed or timed out:`, error);
@@ -286,8 +292,10 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
                     isTimeout: isTimeout
                 };
 
-                // 保留原始数据以便重试（D1模式下不保存二进制数据，避免SQLITE_TOOBIG）
-                await db.put(chunkKey, usingD1 ? '' : chunkRecord.value, {
+                // 保留原始数据以便重试（D1 不保存二进制；其余优先使用内存中的 chunkData，
+                // 因为分片初始写入时 KV 里只存了元数据）
+                const preserveData = usingD1 ? '' : (chunkData !== undefined ? chunkData : chunkRecord.value);
+                await db.put(chunkKey, preserveData, {
                     metadata: errorMetadata,
                     expirationTtl: 3600
                 });
@@ -392,8 +400,10 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                     failedTime: Date.now()
                 };
 
-                // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                await db.put(chunkKey, isD1 ? '' : chunkRecord.value, {
+                // 保留原始数据以便重试（D1 不保存二进制；其余优先用内存里的 chunkData）
+                const { usingD1: isD1 } = checkDatabaseConfig(env);
+                const preserveData = isD1 ? '' : (chunkData !== undefined ? chunkData : chunkRecord.value);
+                await db.put(chunkKey, preserveData, {
                     metadata: errorMetadata,
                     expirationTtl: 3600 // 1小时过期
                 });
@@ -1147,16 +1157,17 @@ export async function cleanupChunkData(env, uploadId, totalChunks) {
     try {
         const db = getDatabase(env);
 
+        // 并发删除，避免分片较多时串行 KV 往返拖慢合并响应
+        const tasks = [];
         for (let i = 0; i < totalChunks; i++) {
             const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
-
-            // 删除数据库中的分块记录
-            await db.delete(chunkKey);
+            tasks.push(Promise.resolve(db.delete(chunkKey)).catch(() => {}));
         }
 
         // 清理multipart info（如果存在）
         const multipartKey = `multipart_${uploadId}`;
-        await db.delete(multipartKey);
+        tasks.push(Promise.resolve(db.delete(multipartKey)).catch(() => {}));
+        await Promise.all(tasks);
 
     } catch (cleanupError) {
         console.warn('Failed to cleanup chunk data:', cleanupError);
