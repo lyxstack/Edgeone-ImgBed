@@ -199,6 +199,35 @@ function computeToken() {
     return hash.digest('hex').slice(0, 8);
 }
 
+// 首屏路由守卫依赖 /api/auth/sessionCheck（冷启动约 200~300ms），把它提前到 HTML 解析阶段发起，
+// 再把 app.js 里的 axios 调用改为优先复用这个请求，守卫无需再等一次往返。
+// 安全性：预取结果只消费一次；任何登录/登出请求发出前都作废预取，避免登录后守卫误用旧会话状态。
+{
+    const SESSION_CALL = 'l.A.get("/api/auth/sessionCheck",{withCredentials:!0})';
+    const SESSION_RE = /l\.A\.get\("\/api\/auth\/sessionCheck",\{withCredentials:!0\}\)/g;
+    const NEW_HOOK = '(function(){var b=window.__siteEntryBootstrap;if(b&&b.sessionCheck){var p=b.sessionCheck;b.sessionCheck=null;return p.then(function(d){return{data:d}})}return ' + SESSION_CALL + '})()';
+    const AXIOS_CREATE = 'const n=o.A.create({baseURL:"/",withCredentials:!0});a.A=n';
+    const AXIOS_PATCHED = 'const n=o.A.create({baseURL:"/",withCredentials:!0});n.interceptors.request.use(function(c){try{if(/\\/api\\/auth\\/(login|adminLogin|logout|resetAuth)/.test(c.url||"")){var b=window.__siteEntryBootstrap;if(b)b.sessionCheck=null}}catch(e){}return c});a.A=n';
+    let touched = 0;
+    for (const name of readdirSync(JS_DIR)) {
+        if (!name.endsWith('.js')) continue;
+        const file = join(JS_DIR, name);
+        let text = readFileSync(file, 'utf8');
+        const before = text;
+        if (text.includes(SESSION_CALL) && !text.includes('if(b&&b.sessionCheck)')) {
+            text = text.replace(SESSION_RE, NEW_HOOK);
+        }
+        if (text.includes(AXIOS_CREATE)) {
+            text = text.replace(AXIOS_CREATE, AXIOS_PATCHED);
+        }
+        if (text !== before) {
+            writeFileSync(file, text);
+            touched += 1;
+        }
+    }
+    console.log(`sessionCheck prefetch hook: ${touched ? `patched ${touched} js file(s)` : 'nothing to do'}`);
+}
+
 const TOKEN = computeToken();
 {
     const html = readFileSync(INDEX_HTML_PATH, 'utf8');
@@ -226,28 +255,40 @@ const TOKEN = computeToken();
             console.log(`cache-bust: index.html entry -> ?v=${TOKEN}`);
         }
 
-        // 首页首屏资源预加载：路由 chunk 783 及其 CSS 原本要等 app.js 执行、路由守卫完成后
-        // 才开始下载；用 <link rel=preload> 让它们与入口 JS 并行。背景壁纸按深浅色预加载。
+        // 首页首屏资源预加载：
+        //   - sessionCheck 提前发起（并 hook 进 app.js 的路由守卫），省掉一次 200~300ms 往返；
+        //   - 首页路由用到的 JS/CSS chunk（903/336/783 等）原本要等 app.js 执行、守卫放行后才下载，
+        //     这里与入口 JS 并行拉取；
+        //   - 壁纸背景按深浅色预加载，logo 所有页面预加载。
         const appNow = readFileSync(appPath, 'utf8');
-        const chunkHash = (kind) => {
-            const markerExact = kind === 'js' ? '"js/"+e+"."+{' : '"css/"+e+"."+{';
-            const i = appNow.indexOf(markerExact);
+        const chunkMapText = (kind) => {
+            const marker = kind === 'js' ? '"js/"+e+"."+{' : '"css/"+e+"."+{';
+            const i = appNow.indexOf(marker);
             if (i < 0) return null;
-            const start = i + markerExact.length;
+            const start = i + marker.length;
             const end = appNow.indexOf('}', start);
-            if (end < 0) return null;
-            const m = appNow.slice(start, end).match(/783:"([0-9a-f]+)"/);
+            return end < 0 ? null : appNow.slice(start, end);
+        };
+        const hashOf = (mapText, id) => {
+            if (!mapText) return null;
+            const m = mapText.match(new RegExp(`(?:^|,)${id}:"([0-9a-f]+)"`));
             return m ? m[1] : null;
         };
-        const jsHash = chunkHash('js');
-        const cssHash = chunkHash('css');
+        const jsMap = chunkMapText('js');
+        const cssMap = chunkMapText('css');
         const bgLight = '/img/' + IMAGE_REFS[0][1].replace(/^img\//, '');
         const bgDark = '/img/' + IMAGE_REFS[1][1].replace(/^img\//, '');
         const logo = '/img/' + IMAGE_REFS[2][1].replace(/^img\//, '');
         const extra = [];
-        if (jsHash) extra.push(`var s=document.createElement('link');s.rel='preload';s.as='script';s.href='/js/783.${jsHash}.js?v=${TOKEN}';head.appendChild(s);`);
-        if (cssHash) extra.push(`var c=document.createElement('link');c.rel='preload';c.as='style';c.href='/css/783.${cssHash}.css';head.appendChild(c);`);
-        const preloadScript = `<script data-cfasync="false" id="entry-preload">(function(){try{var head=document.head;var lg=document.createElement('link');lg.rel='preload';lg.as='image';lg.href='${logo}';head.appendChild(lg);var p=location.pathname;if(p==='/'||p==='/index.html'){var im=document.createElement('link');im.rel='preload';im.as='image';im.href=document.documentElement.classList.contains('dark')?'${bgDark}':'${bgLight}';head.appendChild(im);${extra.join('')}}}catch(e){}})();</script>`;
+        for (const id of ['903', '336', '783']) {
+            const h = hashOf(jsMap, id);
+            if (h) extra.push(`var s=document.createElement('link');s.rel='preload';s.as='script';s.href='/js/${id}.${h}.js?v=${TOKEN}';head.appendChild(s);`);
+        }
+        for (const id of ['173', '336', '783']) {
+            const h = hashOf(cssMap, id);
+            if (h) extra.push(`var c=document.createElement('link');c.rel='preload';c.as='style';c.href='/css/${id}.${h}.css';head.appendChild(c);`);
+        }
+        const preloadScript = `<script data-cfasync="false" id="entry-preload">(function(){try{var b=window.__siteEntryBootstrap=window.__siteEntryBootstrap||{};if(!b.sessionCheck){b.sessionCheck=fetch('/api/auth/sessionCheck',{credentials:'same-origin'}).then(function(r){return r.ok?r.json():Promise.reject(new Error('session '+r.status))});}var head=document.head;var lg=document.createElement('link');lg.rel='preload';lg.as='image';lg.href='${logo}';head.appendChild(lg);var p=location.pathname;if(p==='/'||p==='/index.html'){var im=document.createElement('link');im.rel='preload';im.as='image';im.href=document.documentElement.classList.contains('dark')?'${bgDark}':'${bgLight}';head.appendChild(im);${extra.join('')}}}catch(e){}})();</script>`;
         const current = readFileSync(INDEX_HTML_PATH, 'utf8');
         const PRELOAD_RE = /<script data-cfasync="false" id="entry-preload">[\s\S]*?<\/script>/;
         if (current.includes('</head>')) {
