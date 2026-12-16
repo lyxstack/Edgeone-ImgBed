@@ -59,6 +59,7 @@ function parseArgs(argv) {
     targetUrl: '',
     targetUsername: '',
     targetPassword: '',
+    reindexOnly: false,
   };
   const map = {
     '--dump': 'dump',
@@ -77,6 +78,7 @@ function parseArgs(argv) {
     if (a === '--dry-run') out.dryRun = true;
     else if (a === '--force') out.force = true;
     else if (a === '--skip-settings') out.skipSettings = true;
+    else if (a === '--reindex-only') out.reindexOnly = true;
     else if (a === '--help' || a === '-h') out.help = true;
     else if (map[a]) {
       const key = map[a];
@@ -108,7 +110,8 @@ function printHelp() {
   --chunk <n>          每批文件条数（默认 50）
   --max-bytes <n>      单批请求体字节上限（默认 700000）
   --force              目标站已有数据时强制继续
-  --dry-run            只读取统计，不写入目标站`);
+  --dry-run            只读取统计，不写入目标站
+  --reindex-only       只按备份数据重建目标站索引（文件与设置已导入，仅收尾索引时用）`);
 }
 
 function isHttpUrl(value) {
@@ -326,6 +329,108 @@ async function checkTargetState(targetUrl, cookie) {
   return { settingsCount, fileCount };
 }
 
+/** 按字节/条数上限切分最终索引分块（与 saveIndex 一致：按上传时间倒序） */
+function buildIndexChunks(files) {
+  const entries = Object.entries(files);
+  const ordered = entries.slice().sort((a, b) => {
+    const ta = Number(a[1]?.metadata?.TimeStamp) || 0;
+    const tb = Number(b[1]?.metadata?.TimeStamp) || 0;
+    return tb - ta;
+  });
+  const MAX_ITEMS = 1500;
+  const MAX_BYTES = 600 * 1024;
+  const chunks = [];
+  let current = [];
+  let currentBytes = 2;
+  for (const [id, item] of ordered) {
+    const record = { id, metadata: item?.metadata || {} };
+    const recordBytes = Buffer.byteLength(JSON.stringify(record), 'utf8') + 2;
+    if (current.length > 0 && (current.length >= MAX_ITEMS || currentBytes + recordBytes > MAX_BYTES)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 2;
+    }
+    current.push(record);
+    currentBytes += recordBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+
+  const channelStats = {};
+  let totalSizeMB = 0;
+  for (const [, item] of entries) {
+    const metadata = item?.metadata || {};
+    const size = parseFloat(metadata.FileSize) || 0;
+    totalSizeMB += size;
+    if (metadata.ChannelName) {
+      if (!channelStats[metadata.ChannelName]) channelStats[metadata.ChannelName] = { usedMB: 0, fileCount: 0 };
+      channelStats[metadata.ChannelName].usedMB += size;
+      channelStats[metadata.ChannelName].fileCount += 1;
+    }
+  }
+  const finalMeta = {
+    totalCount: entries.length,
+    totalSizeMB: Math.round(totalSizeMB * 100) / 100,
+    channelStats,
+    chunkCount: chunks.length,
+    chunkSize: MAX_ITEMS,
+  };
+  return { chunks, finalMeta };
+}
+
+/**
+ * 分批向目标站写入最终索引分块（type=index 协议）。
+ * 大库一次性重建索引会超出 EdgeOne 函数单次执行时限，所以由本脚本在客户端切块、逐块上传，
+ * 最后一块携带 finalMeta 写索引元数据并清理导入暂存键。
+ */
+async function uploadIndex(targetUrl, cookie, files) {
+  const { chunks, finalMeta } = buildIndexChunks(files);
+  console.log(`[索引] 开始写入索引：${finalMeta.totalCount} 条 / ${chunks.length} 块（${finalMeta.totalSizeMB} MB）`);
+  for (let i = 0; i < chunks.length; i += 1) {
+    const isLast = i === chunks.length - 1;
+    const payload = { type: 'index', chunkId: i, records: chunks[i] };
+    if (isLast) {
+      payload.finalMeta = finalMeta;
+      payload.cleanupImport = true;
+    }
+    const result = await postWithRetry(
+      `${targetUrl}/api/manage/batch/restore/chunk`,
+      cookie,
+      payload,
+      `索引分块 ${i + 1}/${chunks.length}`,
+    );
+    process.stdout.write(`\r[索引] 已写入 ${i + 1}/${chunks.length} 块（本块 ${result.indexedCount ?? chunks[i].length} 条）`);
+  }
+  process.stdout.write('\n');
+  return finalMeta;
+}
+
+async function verifyTarget(targetUrl, cookie, expectedCount) {
+  try {
+    let total = null;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const verify = await requestJson(`${targetUrl}/api/manage/list?start=0&count=1`, { headers: { cookie } });
+      if (verify.res.ok && verify.json && verify.json.totalCount !== undefined) {
+        total = verify.json.totalCount;
+        if (expectedCount === undefined || total === expectedCount) break;
+      } else {
+        console.warn(`[校验] 列表接口返回异常（HTTP ${verify.res.status}）：${verify.text.slice(0, 200)}`);
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    if (total !== null) {
+      const ok = expectedCount === undefined || total === expectedCount;
+      console.log(`[校验] 后台列表接口返回：共 ${total} 条记录${expectedCount !== undefined ? `（期望 ${expectedCount} 条，${ok ? '一致' : '不一致，可能仍在写入'}）` : ''}`);
+    }
+    const idx = await requestJson(`${targetUrl}/api/manage/batch/list?limit=1`, { headers: { cookie } });
+    if (idx.json?.success) {
+      console.log(`[校验] 目标站可读取文件记录 ${(idx.json.records || []).length} 条（抽样 1 条）`);
+    }
+  } catch (error) {
+    console.warn(`[校验] 校验请求失败：${error.message}`);
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -380,6 +485,13 @@ async function main() {
     'EO 目标站',
   );
 
+  if (opts.reindexOnly) {
+    console.log('[索引] --reindex-only：不重写文件与设置，只按备份数据重建目标站索引');
+    await uploadIndex(opts.targetUrl, cookie, dump.files);
+    await verifyTarget(opts.targetUrl, cookie, dump.fileCount);
+    return;
+  }
+
   const state = await checkTargetState(opts.targetUrl, cookie);
   if ((state.fileCount > 0 || state.settingsCount > 0) && !opts.force) {
     throw new Error(
@@ -419,31 +531,19 @@ async function main() {
     const result = await postWithRetry(
       `${opts.targetUrl}/api/manage/batch/restore/chunk`,
       cookie,
-      { type: 'settings', data },
+      { type: 'settings', data, deferFinalize: true },
       `设置批次 ${i + 1}/${settingBatches.length}`,
     );
     restoredSettings += result.restoredCount ?? settingBatches[i].length;
     lastResult = result;
   }
-  console.log(`[导入] 设置写入完成：${restoredSettings} 项` + (lastResult?.importedCount !== undefined
-    ? `；索引收尾：纳入 ${lastResult.importedCount} 条，清理旧残留 ${lastResult.deletedStaleCount ?? 0} 条`
-    : ''));
+  console.log(`[导入] 设置写入完成：${restoredSettings} 项`);
 
-  // ---------- 5. 校验 ----------
-  try {
-    const verify = await requestJson(`${opts.targetUrl}/api/manage/list?start=0&count=1`, { headers: { cookie } });
-    if (verify.res.ok && verify.json && verify.json.totalCount !== undefined) {
-      console.log(`[校验] 后台列表接口返回：共 ${verify.json.totalCount} 条记录`);
-    } else {
-      console.warn(`[校验] 列表接口返回异常（HTTP ${verify.res.status}）：${verify.text.slice(0, 200)}`);
-    }
-    const idx = await requestJson(`${opts.targetUrl}/api/manage/batch/list?limit=1`, { headers: { cookie } });
-    if (idx.json?.success) {
-      console.log(`[校验] 目标站可读取文件记录 ${(idx.json.records || []).length} 条（抽样 1 条）`);
-    }
-  } catch (error) {
-    console.warn(`[校验] 校验请求失败：${error.message}`);
-  }
+  // ---------- 5. 分批写入最终索引 ----------
+  await uploadIndex(opts.targetUrl, cookie, dump.files);
+
+  // ---------- 6. 校验 ----------
+  await verifyTarget(opts.targetUrl, cookie, dump.fileCount);
 
   console.log('\n迁移完成。');
   if (!opts.skipSettings && settingEntries.length > 0) {
