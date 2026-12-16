@@ -12,6 +12,7 @@
  * 幂等：重复执行不会破坏文件。
  */
 import { readFileSync, writeFileSync, readdirSync } from 'fs';
+import { createHash } from 'crypto';
 import { gzipSync } from 'zlib';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -140,6 +141,41 @@ if (changed > 0) {
 const INDEX_HTML_PATH = join(ROOT, 'frontend-dist', 'index.html');
 const INDEX_GZ_PATH = INDEX_HTML_PATH + '.gz';
 const BADGE_TAG = '<script data-cfasync="false" defer="defer" src="/js/upstream-badge.js"></script>';
+
+// ---------------------------------------------------------------------------
+// 缓存失效（静态层对 js 设置为 max-age=31536000, immutable）：
+// 本脚本是原地改 chunk 内容而不改文件名，浏览器会继续命中旧缓存、拿不到新的上传阈值逻辑。
+// 这里用补丁后 chunk 内容的短哈希作为版本号：
+//   - 入口 app.<hash>.js 里 webpack 的异步 chunk 加载地址统一追加 ?v=<token>；
+//   - index.html 引用入口脚本也加 ?v=<token>（index.html 本身 no-cache）。
+// 静态层缓存键包含 query，版本变化后浏览器就会拉取新 JS。
+// ---------------------------------------------------------------------------
+{
+    const html = readFileSync(INDEX_HTML_PATH, 'utf8');
+    const appMatch = html.match(/src="\/js\/(app\.[0-9a-f]+\.js)(?:\?v=[0-9a-f]+)?"/);
+    if (appMatch) {
+        const token = createHash('sha1').update(readFileSync(BUNDLE)).digest('hex').slice(0, 8);
+        const appPath = join(JS_DIR, appMatch[1]);
+        let app = readFileSync(appPath, 'utf8');
+        const before = app;
+        app = app.replaceAll('[e]+".js"', `[e]+".js?v=${token}"`);
+        if (app !== before) {
+            writeFileSync(appPath, app);
+            console.log(`cache-bust: chunk loader patched in ${appMatch[1]} (?v=${token})`);
+        } else if (!app.includes(`?v=${token}`)) {
+            console.warn('cache-bust: chunk loader pattern not found (bundle changed?)');
+        }
+        const appRe = new RegExp(`src="/js/${appMatch[1].replace(/\./g, '\\.')}(\\?v=[0-9a-f]+)?"`);
+        const nextHtml = html.replace(appRe, `src="/js/${appMatch[1]}?v=${token}"`);
+        if (nextHtml !== html) {
+            writeFileSync(INDEX_HTML_PATH, nextHtml);
+            console.log(`cache-bust: index.html entry -> ?v=${token}`);
+        }
+    } else {
+        console.warn('cache-bust: app entry script not found in index.html');
+    }
+}
+
 {
     const html = readFileSync(INDEX_HTML_PATH, 'utf8');
     if (!html.includes('/js/upstream-badge.js')) {
