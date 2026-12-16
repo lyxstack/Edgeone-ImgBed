@@ -563,7 +563,8 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
 
     } catch (error) {
         console.log('Telegram upload error:', error.message);
-        res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
+        const debugDetail = url.searchParams.get('debug') === 'true' ? ` [debug: ${error?.message || error}]` : '';
+        res = createResponse('upload error, check your environment params about telegram channel!' + debugDetail, { status: 400 });
     } finally {
         return res;
     }
