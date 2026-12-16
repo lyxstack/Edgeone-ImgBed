@@ -468,6 +468,143 @@ export async function mergeOperationsToIndex(context, options = {}) {
     }
 }
 
+/* ================= EdgeOne 运行时：快照 + 挂起操作内存叠加 =================
+ * EdgeOne 边缘函数在单次请求里重写整份分块索引（上万条记录、约 9MB JSON、4 次 KV put）
+ * 会触发运行时资源限制，表现为接口返回 545 "Error return from script"。
+ * 因此在 EdgeOne 模式下：
+ *   - 读索引时把挂起的原子操作在内存里叠加到最近一次快照上，不落盘；
+ *   - 快照压缩由维护动作（/api/manage/list?action=merge-operations）显式触发。
+ */
+const EDGE_OVERLAY_MAX_OPERATIONS = 500;
+const EDGE_OVERLAY_CONCURRENCY = 10;
+
+export function isEdgeOverlayMode(env) {
+    return env?.EDGEONE_RUNTIME === '1';
+}
+
+/**
+ * 读取 lastOperationId 之后的全部挂起操作（不设 30 条上限，供内存叠加使用）
+ */
+async function getAllPendingOperationsForOverlay(context, lastOperationId = null) {
+    const db = getDatabase(context.env);
+    const names = [];
+    let cursor = null;
+
+    while (true) {
+        const response = await db.list({
+            prefix: OPERATION_KEY_PREFIX,
+            limit: KV_LIST_LIMIT,
+            cursor,
+        });
+        for (const item of response.keys || []) {
+            const name = item.name;
+            if (!name || !name.startsWith(OPERATION_KEY_PREFIX)) continue;
+            if (lastOperationId && name <= OPERATION_KEY_PREFIX + lastOperationId) continue;
+            names.push(name);
+        }
+        const nextCursor = response.cursor;
+        if (!nextCursor || nextCursor === cursor || response.list_complete !== false) break;
+        cursor = nextCursor;
+    }
+
+    names.sort();
+    const target = names.slice(0, EDGE_OVERLAY_MAX_OPERATIONS);
+    const operations = [];
+
+    for (let i = 0; i < target.length; i += EDGE_OVERLAY_CONCURRENCY) {
+        const batch = target.slice(i, i + EDGE_OVERLAY_CONCURRENCY);
+        const results = await Promise.all(batch.map(async (name) => {
+            try {
+                const raw = await db.get(name);
+                if (!raw) return null;
+                const operation = JSON.parse(raw);
+                operation.id = name.substring(OPERATION_KEY_PREFIX.length);
+                return operation;
+            } catch (error) {
+                console.warn(`Failed to parse pending operation ${name}:`, error);
+                return null;
+            }
+        }));
+        for (const operation of results) {
+            if (operation) operations.push(operation);
+        }
+    }
+
+    operations.sort((a, b) => a.timestamp - b.timestamp);
+    return { operations, truncated: names.length > target.length };
+}
+
+/**
+ * 把操作列表应用到内存中的索引对象（不落盘）
+ */
+export function applyOperationsToIndexInMemory(index, operations) {
+    let applied = 0;
+    for (const operation of operations) {
+        try {
+            switch (operation.type) {
+                case 'add':
+                    applyAddOperation(index, operation.data);
+                    break;
+                case 'remove':
+                    applyRemoveOperation(index, operation.data);
+                    break;
+                case 'move':
+                    applyMoveOperation(index, operation.data);
+                    break;
+                case 'batch_add':
+                    applyBatchAddOperation(index, operation.data);
+                    break;
+                case 'batch_remove':
+                    applyBatchRemoveOperation(index, operation.data);
+                    break;
+                case 'batch_move':
+                    applyBatchMoveOperation(index, operation.data);
+                    break;
+                default:
+                    continue;
+            }
+            applied++;
+        } catch (error) {
+            console.error(`Error applying operation ${operation.id}:`, error);
+        }
+    }
+    return applied;
+}
+
+/**
+ * 读取「生效索引」：
+ *   - 普通运行时（CF/Docker）：先把挂起操作合并落盘，再读分块索引；
+ *   - EdgeOne 运行时：读快照 + 把挂起操作在内存里叠加，不写回大索引。
+ * 失败时返回 { success: false, error }，不抛异常。
+ */
+async function loadEffectiveIndex(context) {
+    if (isEdgeOverlayMode(context.env)) {
+        const base = await getIndex(context);
+        if (base.success === false) return base;
+        try {
+            const pending = await getAllPendingOperationsForOverlay(context, base.lastOperationId || null);
+            if (pending.operations.length > 0) {
+                const applied = applyOperationsToIndexInMemory(base, pending.operations);
+                base.totalCount = base.files.length;
+                base.lastUpdated = Date.now();
+                console.log(`[edgeone-overlay] applied ${applied}/${pending.operations.length} pending operations${pending.truncated ? ' (truncated)' : ''}`);
+            }
+        } catch (error) {
+            console.warn('Failed to apply pending operations in memory:', error);
+        }
+        return base;
+    }
+
+    const mergeResult = await mergeOperationsToIndex(context);
+    if (!mergeResult.success) {
+        return {
+            success: false,
+            error: 'Failed to merge operations: ' + mergeResult.error,
+        };
+    }
+    return await getIndex(context);
+}
+
 /**
  * 读取文件索引，支持搜索和分页
  * @param {Object} context - 上下文对象
@@ -517,16 +654,10 @@ export async function readIndex(context, options = {}) {
         // 处理目录满足无头有尾的格式，根目录为空
         const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
 
-        // 处理挂起的操作
-        const mergeResult = await mergeOperationsToIndex(context);
-        if (!mergeResult.success) {
-            throw new Error('Failed to merge operations: ' + mergeResult.error);
-        }
-
-        // 获取当前索引
-        const index = await getIndex(context);
+        // 处理挂起的操作并获取当前索引（EdgeOne 运行时为内存叠加，不落盘）
+        const index = await loadEffectiveIndex(context);
         if (!index.success) {
-            throw new Error('Failed to get index');
+            throw new Error(index.error || 'Failed to get index');
         }
 
         let filteredFiles = index.files;
@@ -852,7 +983,7 @@ export async function rebuildIndex(context, progressCallback = null) {
  */
 export async function getIndexInfo(context, options = {}) {
     try {
-        const index = await getIndex(context);
+        const index = await loadEffectiveIndex(context);
 
         // 检查索引是否成功获取
         if (index.success === false) {
@@ -2150,11 +2281,8 @@ export async function getIndexStorageStats(context) {
  * @returns {Object} 树形结构 { name, path, children }
  */
 export async function getDirectoryTree(context) {
-    // 1. 合并挂起操作
-    await mergeOperationsToIndex(context);
-
-    // 2. 获取索引
-    const index = await getIndex(context);
+    // 1. 合并挂起操作并获取索引（EdgeOne 运行时为内存叠加，不落盘）
+    const index = await loadEffectiveIndex(context);
 
     // 3. 提取所有目录路径
     const directorySet = new Set();

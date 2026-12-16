@@ -221,10 +221,17 @@ async function executeChain(middlewares, handler, context) {
  */
 export async function handleRequest(eventContext) {
     const context = toPagesContext(eventContext);
-    return await dispatch(context.request, context.env, {
-        waitUntil: context.waitUntil,
-        passThroughOnException: () => {},
-    });
+    try {
+        const response = await dispatch(context.request, context.env, {
+            waitUntil: context.waitUntil,
+            passThroughOnException: () => {},
+        });
+        // 等待后台任务（上传后的索引写入等）完成再返回，避免响应返回后任务被运行时终止
+        await context.flushPendingTasks();
+        return response;
+    } finally {
+        await context.flushPendingTasks();
+    }
 }
 
 async function dispatch(request, env, ctx) {

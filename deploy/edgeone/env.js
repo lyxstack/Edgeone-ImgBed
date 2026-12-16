@@ -116,6 +116,9 @@ export function createEdgeEnv(context) {
   delete env.ASSETS;
 
   if (!env.SERVER_RUNTIME) env.SERVER_RUNTIME = 'pages';
+  // 标记当前运行在 EdgeOne 适配层：索引更新走「快照 + 挂起操作内存叠加」，
+  // 避免在单次请求里重写整份大索引触发运行时 545。
+  if (!env.EDGEONE_RUNTIME) env.EDGEONE_RUNTIME = '1';
 
   return new Proxy(env, {
     get(target, prop, receiver) {
@@ -146,19 +149,42 @@ export function toPagesContext(context) {
     }
   }
 
+  // EdgeOne 函数的 waitUntil 在响应返回后不保证会把任务跑完（上传后的索引写入依赖它）。
+  // 这里同时登记到 pendingTasks，由入口在返回响应前等待（带超时兜底）。
+  const pendingTasks = [];
+  const waitUntil = (promise) => {
+    if (!promise || typeof promise.then !== 'function') return;
+    const guarded = promise.then(
+      () => undefined,
+      (error) => { console.error('[edgeone] waitUntil error:', error); },
+    );
+    pendingTasks.push(guarded);
+    if (typeof context.waitUntil === 'function') {
+      try {
+        context.waitUntil(guarded);
+      } catch (error) {
+        console.warn('[edgeone] native waitUntil failed:', error?.message || error);
+      }
+    }
+  };
+
+  const flushPendingTasks = async (timeoutMs = 15000) => {
+    if (pendingTasks.length === 0) return;
+    let timer;
+    const timeout = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs); });
+    await Promise.race([Promise.allSettled(pendingTasks), timeout]);
+    clearTimeout(timer);
+    pendingTasks.length = 0;
+  };
+
   return {
     request,
     env,
     params: context.params || {},
     data: { serverRuntime: 'pages' },
     clientIp,
-    waitUntil: (promise) => {
-      if (typeof context.waitUntil === 'function') {
-        context.waitUntil(promise);
-      } else if (promise && typeof promise.catch === 'function') {
-        promise.catch((error) => console.error('[edgeone] waitUntil error:', error));
-      }
-    },
+    waitUntil,
+    flushPendingTasks,
     passThroughOnException: () => {},
     next: null,
   };
