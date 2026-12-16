@@ -256,7 +256,8 @@ async function dispatch(request, env, ctx) {
                 status: 200,
                 headers: {
                     'Content-Type': 'text/html; charset=utf-8',
-                    'Cache-Control': 'no-cache',
+                    // 30 秒浏览器短缓存：刷新首页不再每次回源；发版时 JS 走 ?v= 版本参数，旧页面也不会拿错资源
+                    'Cache-Control': 'public, max-age=30',
                 },
             }));
         }

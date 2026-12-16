@@ -6,7 +6,11 @@ import { fetchPageConfig, fetchUploadConfig } from "../utils/sysConfig.js";
 
 export async function handle(context) {
     const { env } = context;
-    const PageConfig = await fetchPageConfig(env);
+    // 页面配置与上传配置互不依赖，并行读取（两者都带短 TTL 内存缓存）
+    const [PageConfig, uploadCfg] = await Promise.all([
+        fetchPageConfig(env),
+        fetchUploadConfig(env),
+    ]);
     const userConfigList = PageConfig.config;
     const userConfig = {};
     
@@ -33,7 +37,7 @@ export async function handle(context) {
     // 文件有效期：上传页和 API 用户据此展示可选项，最终仍由上传接口按设置校验
     // 字段始终存在，前端据此区分“后端支持但功能关闭”（enabled=false）和“后端尚不支持”（没有该字段）；
     // serverRuntime 只表示部署平台，不能代替这个能力判断
-    const { fileExpiry } = await fetchUploadConfig(env);
+    const { fileExpiry } = uploadCfg;
     userConfig.fileExpiry = fileExpiry?.enabled
         ? {
             enabled: true,
@@ -44,8 +48,13 @@ export async function handle(context) {
         : { enabled: false };
 
     // 检查 USER_CONFIG 是否为空或未定义
+    const noCacheHeaders = {
+        'Content-Type': 'application/json',
+        // 首页配置变化不频繁：同一浏览器 10 秒内重复打开不再回源，减少首屏等待
+        'Cache-Control': 'private, max-age=10',
+    };
     if (!userConfig) {
-        return new Response(JSON.stringify({}), { status: 200 });
+        return new Response(JSON.stringify({}), { status: 200, headers: noCacheHeaders });
     }
 
     try {
@@ -53,12 +62,12 @@ export async function handle(context) {
         const parsedConfig = userConfig;
         // 检查解析后的结果是否为对象
         if (typeof parsedConfig === 'object' && parsedConfig !== null) {
-            return new Response(JSON.stringify(parsedConfig), { status: 200 });
+            return new Response(JSON.stringify(parsedConfig), { status: 200, headers: noCacheHeaders });
         } else {
-            return new Response(JSON.stringify({}), { status: 200 });
+            return new Response(JSON.stringify({}), { status: 200, headers: noCacheHeaders });
         }
     } catch (error) {
         // 捕捉解析错误并返回空对象
-        return new Response(JSON.stringify({}), { status: 200 });
+        return new Response(JSON.stringify({}), { status: 200, headers: noCacheHeaders });
     }
 }

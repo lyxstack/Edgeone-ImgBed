@@ -33,13 +33,13 @@ export async function handle(context) {  // Contents of context object
         return response;
     };
 
-    // 读取各项配置，存入 context
+    // 读取各项配置，存入 context（两份配置互不依赖，并行读取）
     let stageStart = Date.now();
-    const securityConfig = await fetchSecurityConfig(env);
-    addTiming(context, 'cfg-security', stageStart);
-    stageStart = Date.now();
-    const uploadConfig = await fetchUploadConfig(env, context);
-    addTiming(context, 'cfg-upload', stageStart);
+    const [securityConfig, uploadConfig] = await Promise.all([
+        fetchSecurityConfig(env),
+        fetchUploadConfig(env, context),
+    ]);
+    addTiming(context, 'cfg', stageStart);
 
     context.securityConfig = securityConfig;
     context.uploadConfig = uploadConfig;
@@ -504,6 +504,16 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
     const fileSize = file.size;
 
     const telegramAPI = new TelegramAPI(tgBotToken, tgProxyUrl);
+    // ?timing=1 时把中转 Worker 返回的内部耗时（Worker 到 Telegram）一并输出，用于定位瓶颈
+    telegramAPI.onResponseHeaders = (headers) => {
+        if (!context.timings) return;
+        const fetchMs = headers.get('x-relay-fetch-ms');
+        if (fetchMs) context.timings.push(`tg-worker;dur=${Number(fetchMs) || 0}`);
+        const totalMs = headers.get('x-relay-total-ms');
+        if (totalMs) context.timings.push(`tg-worker-total;dur=${Number(totalMs) || 0}`);
+        const colo = headers.get('x-relay-colo');
+        if (colo) context.timings.push(`tg-colo;desc=${colo};dur=0`);
+    };
 
     // 16MB 分片阈值 (TG Bot getFile download limit: 20MB, leave 4MB safety margin)
     const CHUNK_SIZE = 16 * 1024 * 1024; // 16MB

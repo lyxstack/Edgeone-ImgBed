@@ -115,6 +115,8 @@ async function startMerge(context, uploadId, totalChunks, originalFileName, orig
         };
         console.log(`Merge status: ${JSON.stringify(mergeStatus)}`);
 
+        // 页面配置只用于拼公开链接，提前与合并流程并行读取（不阻塞合并主流程）
+        const pageConfigPromise = fetchPageConfig(env).catch(() => null);
         // 同步执行合并
         const mergeStart = Date.now();
         const result = await handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
@@ -122,19 +124,19 @@ async function startMerge(context, uploadId, totalChunks, originalFileName, orig
 
         if (result.success) {
             const cleanupStart = Date.now();
-            // 清理临时分块数据
-            await cleanupChunkData(env, uploadId, totalChunks);
-
-            // 清理上传会话
-            await cleanupUploadSession(env, uploadId);
+            // 清理分块数据与上传会话互相独立，并行删除
+            await Promise.all([
+                cleanupChunkData(env, uploadId, totalChunks),
+                cleanupUploadSession(env, uploadId),
+            ]);
             addTiming(context, 'merge-cleanup', cleanupStart);
 
             // 构建公开访问链接（使用 urlPrefix 配置）
             if (result.result && result.result.length > 0) {
                 const src = result.result[0].src;
                 const fileName = src.startsWith('/file/') ? src.slice(6) : src.split('/file/').pop();
-                const pageConfig = await fetchPageConfig(env);
-                const urlPrefixConfig = pageConfig.config?.find(c => c.id === 'urlPrefix');
+                const pageConfig = await pageConfigPromise;
+                const urlPrefixConfig = pageConfig?.config?.find(c => c.id === 'urlPrefix');
                 const urlPrefix = urlPrefixConfig?.value || '';
                 if (urlPrefix) {
                     result.result[0].publicUrl = `${urlPrefix.replace(/\/+$/, '')}/${fileName}`;

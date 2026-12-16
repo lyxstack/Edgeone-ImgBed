@@ -51,6 +51,9 @@ export class TelegramAPI {
             body,
         });
         console.log('Telegram API response:', response.status, response.statusText);
+        if (typeof this.onResponseHeaders === 'function') {
+            try { this.onResponseHeaders(response.headers); } catch { /* diagnostics only */ }
+        }
         // 直接解析响应体判断 ok：部分边缘运行时（如 EdgeOne）在代理响应上的 response.ok 不可靠
         const responseText = await response.text();
         let responseData;

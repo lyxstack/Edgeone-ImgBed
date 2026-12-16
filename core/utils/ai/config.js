@@ -95,7 +95,7 @@ export async function getAIConfig(env) {
         if (!value) return defaultAIConfig();
         try { return JSON.parse(value); }
         catch { throw new APIError('INVALID_CONFIG', 'Saved AI settings are invalid.', 503); }
-    });
+    }, 10000);
 }
 
 export function maskAPIKey(apiKey) {

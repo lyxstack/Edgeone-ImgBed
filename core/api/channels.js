@@ -67,7 +67,11 @@ export async function handle(context) {
 
         return new Response(JSON.stringify(channels), {
             status: 200,
-            headers: { 'Content-Type': 'application/json' }
+            headers: {
+                'Content-Type': 'application/json',
+                // 上传页初始化后立即拉取渠道列表，短缓存让同一浏览器重复打开命中本地缓存
+                'Cache-Control': 'private, max-age=10'
+            }
         });
     } catch (error) {
         console.error('Failed to get channels:', error);

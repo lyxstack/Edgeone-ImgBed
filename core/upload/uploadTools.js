@@ -387,16 +387,16 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
 export async function endUpload(context, fileId, metadata) {
     const { env, url } = context;
 
-    // 清除CDN缓存
     const cdnUrl = `https://${url.hostname}/file/${fileId}`;
     const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
-    await purgeCDNCache(env, cdnUrl, url, normalizedFolder);
-
-    // 更新文件索引（索引更新时会自动计算容量统计）
-    await addFileToIndex(context, fileId, metadata);
-
-    // 自动标签属于上传后的后台增强任务，任何失败都不得改变上传结果。
-    await autoTagUploadedFile(context, fileId, metadata);
+    // 清缓存与写索引互不依赖，并行执行；自动标签依赖索引记录先落库，保持在索引写入之后
+    const indexPromise = addFileToIndex(context, fileId, metadata);
+    const autoTagPromise = indexPromise.then(() => autoTagUploadedFile(context, fileId, metadata));
+    await Promise.all([
+        purgeCDNCache(env, cdnUrl, url, normalizedFolder),
+        indexPromise,
+        autoTagPromise,
+    ]);
 }
 
 // 从 request 中解析 ip 地址
@@ -424,12 +424,12 @@ export function getUploadIp(request, context) {
 // 检查上传IP是否被封禁
 export async function isBlockedUploadIp(env, uploadIp) {
     try {
-        // 封禁列表与上传无关地频繁读取，3 秒内存缓存（管理端修改时立即失效）
+        // 封禁列表与上传无关地频繁读取，10 秒内存缓存（管理端修改时当前实例立即失效）
         const list = await cachedConfigJson('blockipList', async () => {
             const db = getDatabase(env);
             const raw = await db.get("manage@blockipList");
             return raw ? raw.split(",") : [];
-        });
+        }, 10000);
 
         return list.includes(uploadIp);
     } catch (error) {
@@ -473,6 +473,12 @@ export async function buildUniqueFileId(context, fileName, fileType = 'applicati
         }
     } else {
         baseId = normalizedFolder ? `${normalizedFolder}/${unique_index}_${fileName}` : `${unique_index}_${fileName}`;
+    }
+
+    // default / index 命名已带「毫秒时间戳 + 随机数」前缀，撞名概率可忽略：
+    // 省掉一次 KV 读取（每次约 40~50ms），origin / short 等仍按原逻辑查重
+    if (nameType === 'default' || nameType === 'index') {
+        return baseId;
     }
 
     // 检查基础ID是否已存在

@@ -58,7 +58,7 @@ export async function fetchUploadConfig(env, context = null) {
     try {
         const db = getDatabase(env);
         // 3 秒内存缓存：同一次上传/合并内多次读取配置不再重复打 KV
-        const settings = await cachedConfigJson('sysconfig:upload', () => getUploadConfig(db, env));
+        const settings = await cachedConfigJson('sysconfig:upload', () => getUploadConfig(db, env), 10000);
         // 去除 已禁用 的渠道
         settings.telegram.channels = settings.telegram.channels.filter((channel) => channel.enabled);
         settings.cfr2.channels = settings.cfr2.channels.filter((channel) => channel.enabled);
@@ -130,7 +130,7 @@ export async function fetchSecurityConfig(env, options = {}) {
 export async function fetchPageConfig(env) {
     try {
         const db = getDatabase(env);
-        const settings = await cachedConfigJson('sysconfig:page', () => getPageConfig(db, env));
+        const settings = await cachedConfigJson('sysconfig:page', () => getPageConfig(db, env), 10000);
         return settings;
     } catch (error) {
         console.error('Failed to fetch page config:', error);
@@ -142,7 +142,7 @@ export async function fetchPageConfig(env) {
 export async function fetchOthersConfig(env) {
     try {
         const db = getDatabase(env);
-        const settings = await cachedConfigJson('sysconfig:others', () => getOthersConfig(db, env));
+        const settings = await cachedConfigJson('sysconfig:others', () => getOthersConfig(db, env), 10000);
         return settings;
     } catch (error) {
         console.error('Failed to fetch others config:', error);
