@@ -60,7 +60,7 @@
 - **不支持 Cloudflare R2 绑定**（`env.img_r2` 会被适配层移除）、D1 绑定、Cloudflare Cache API 与 Cron Trigger。
   - 如果原 CF 部署用的是 R2 绑定渠道：请在 S3 渠道中改填 R2 的 S3 Endpoint（`https://<accountid>.r2.cloudflarestorage.com`）、Region、Bucket、AccessKeyId、SecretAccessKey，并按需开启 Path-Style / 填写 CDN 域名。
   - 如果原部署用的是 Telegram / Discord / S3 / WebDAV 等凭据配置在 KV 设置里的渠道：迁移设置后即可继续使用。
-- Edge Functions 限制：代码包 ≤ 5MB、请求体 ≤ 1MB、单次 CPU 200ms。前端已打补丁把分片大小与直传阈值压到 **900KB**（`scripts/patch-frontend-edgeone.mjs`，构建时自动执行），上传大文件会自动走分片。
+- Edge Functions 限制：代码包 ≤ 5MB、请求体约 5MB（实测 4.9MB 正常、5.8MB 返回 545）。前端已打补丁：直传阈值 **4.5MB**，非 S3 渠道分片大小 **4.5MB**（S3 因分片暂存 KV 保持 900KB），分片并发 4（`scripts/patch-frontend-edgeone.mjs`，构建时自动执行）。
 - 已知限制（与上游移植版一致）：去重扫描（dedup）在 EdgeOne 下不做实际对象读取；CF 缓存清理在 EdgeOne 下为空实现；没有 Cron，过期清理依赖访问后台列表触发或手动调用清理接口。
 
 ---
@@ -150,7 +150,7 @@ npm run build
 edge-functions/[[default]].js   唯一 EdgeOne 函数入口（catch-all），转发到 deploy/edgeone/index.js
 deploy/edgeone/                 EdgeOne 适配层：index.js 路由表、env.js 运行时兼容、kv.js KV 兼容、s3.js 轻量 S3 客户端、cache.js 缓存旁路
 core/                           业务逻辑（由上游 functions/ 改名，处理函数命名由 onRequest* 改为 handle*）
-frontend-dist/                  前端构建产物（已打入 900KB 分片补丁与上游更新提示脚本）
+frontend-dist/                  前端构建产物（已打入 4.5MB 分片补丁与上游更新提示脚本）
 scripts/patch-frontend-edgeone.mjs  前端补丁 + 生成 SPA 回退页（部署构建时运行）
 scripts/migrate-cf-kv.mjs       CF KV → EdgeOne KV 迁移脚本
 scripts/upstream-sync.mjs       上游更新检测/抓取辅助脚本（维护用）
@@ -164,7 +164,7 @@ edgeone.json                    EdgeOne 项目构建配置
 3. 业务处理函数统一命名为 `handle` / `handleGet` / `handlePost` / `handleOptions` 等，**不要**改回 `onRequestGet` / `onRequestPost`：EdgeOne 运行时会扫描这些命名导出并直接调用，绕过入口路由表。
 4. EdgeOne KV 的 key 只允许 `[A-Za-z0-9_]`，所有业务 key 必须走 `core` 里的 `db`（最终到 `deploy/edgeone/kv.js` 编码），不要直接拿业务 key 去调用原生 KV。
 5. 不要引入 `@aws-sdk/client-s3`、`@sentry/*` 等大依赖；S3 统一用 `deploy/edgeone/s3.js`。
-6. 大文件靠前端分片（≤900KB/片）进入函数，合并时配合 `S3_SINGLE_PUT_MERGE=true`。
+6. 大文件靠前端分片（非 S3 渠道 4.5MB/片；S3 渠道 900KB/片）进入函数，合并时配合 `S3_SINGLE_PUT_MERGE=true`。
 7. 上游同步：`core/utils/upstreamBaseline.js` 记录了当前适配的上游基线（v2.7.9 / `c8fc6f15816cc3634bc5bdc17947a141c3c1e5f3`）；可用 `node scripts/upstream-sync.mjs check` 查看上游是否有新版本。
 
 ---

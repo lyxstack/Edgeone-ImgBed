@@ -2,8 +2,10 @@
  * 前端分片参数补丁（EdgeOne 请求体 / KV 限制）
  *
  * CloudFlare-ImgBed 前端默认按 16MB 分片、20MB 以下整包直传。
- * EdgeOne 适配需要改两处参数：
- *   1. 分片大小 900KB：分片数据要先落到 KV（单值上限 1MB），所以分片不能更大；
+ * EdgeOne 适配需要改三处参数：
+ *   1. 分片大小：普通渠道 4.5MB（实测边缘函数请求体上限约 5MB：4.9MB 200、5.8MB 545），
+ *      分片请求数减少 5 倍，大幅缩短大文件上传与合并耗时；
+ *      S3 渠道仍保持 900KB（S3 staged 模式要把分片数据暂存到 KV，单值上限 1MB）；
  *   2. 整包直传阈值 4.5MB：实测边缘函数请求体 4.9MB 可正常处理、5.8MB 返回 545。
  *      低于 4.5MB 的图片一次请求直传（不会再走分片、也不会出现「分块上传完成，正在合并文件」提示），
  *      只有超过 4.5MB 的大图才走分片。
@@ -21,8 +23,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, '..');
 const JS_DIR = join(ROOT, 'frontend-dist', 'js');
 
-// 900000 字节 ≈ 0.86MB，给 multipart 字段与头部留出余量
-const CHUNK_BYTES = '900000';
+// S3 分片需暂存 KV（单值上限 1MB），保持 900000 字节 ≈ 0.86MB
+const S3_CHUNK_BYTES = '900000';
+// 其它渠道分片大小：4.5MB，给 multipart 字段与请求体 5MB 上限留出余量
+const CHUNK_BYTES = '4500000';
 // 整包直传阈值（文件字节数）：4.5MB，实测请求体上限约 5MB，留出表单字段余量
 const DIRECT_BYTES = '4500000';
 // 分片并发数（上游为 3）
@@ -36,6 +40,8 @@ const UPLOAD_CONCURRENCY = '4';
 function findBundle() {
     const raw = ['"discord"===o?9437184:16777216', 'const i=20971520;e.file.size>i'];
     const patched = [
+        `"s3"===o?${S3_CHUNK_BYTES}:${CHUNK_BYTES}`,
+        `"discord"===o?${S3_CHUNK_BYTES}:${S3_CHUNK_BYTES}`,
         `"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`,
         `const i=${DIRECT_BYTES};e.file.size>i`,
         'const i=900000;e.file.size>i',
@@ -63,8 +69,11 @@ const PRELINK_TITLE_METHOD = 'titleHref(){return this.userConfig?.logoLink||""},
 const DUP_TITLE = PRELINK_TITLE_METHOD + PRELINK_TITLE_METHOD;
 
 const REPLACEMENTS = [
-    // 分片大小：discord 9MB / 其它 16MB -> 统一 900KB（分片要落 KV，KV 单值上限 1MB）
-    ['"discord"===o?9437184:16777216', `"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`],
+    // 分片大小：discord 9MB / 其它 16MB -> S3 900KB（分片落 KV，单值上限 1MB），其它渠道 4.5MB
+    ['"discord"===o?9437184:16777216', `"s3"===o?${S3_CHUNK_BYTES}:${CHUNK_BYTES}`],
+    // 旧补丁迁移：分片 900KB（全渠道） -> S3 保持 900KB，其它渠道 4.5MB
+    [`"discord"===o?${S3_CHUNK_BYTES}:${S3_CHUNK_BYTES}`, `"s3"===o?${S3_CHUNK_BYTES}:${CHUNK_BYTES}`],
+    [`"discord"===o?${CHUNK_BYTES}:${CHUNK_BYTES}`, `"s3"===o?${S3_CHUNK_BYTES}:${CHUNK_BYTES}`],
     // 整包直传阈值：20MB -> 4.5MB（超过才走分片，实测 EdgeOne 请求体约 5MB 上限）
     ['const i=20971520;e.file.size>i', `const i=${DIRECT_BYTES};e.file.size>i`],
     // 旧补丁迁移：整包直传阈值 900KB -> 4.5MB
@@ -158,12 +167,17 @@ const BADGE_TAG = '<script data-cfasync="false" defer="defer" src="/js/upstream-
         const appPath = join(JS_DIR, appMatch[1]);
         let app = readFileSync(appPath, 'utf8');
         const before = app;
-        app = app.replaceAll('[e]+".js"', `[e]+".js?v=${token}"`);
+        const chunkLoaderRe = /\[e\]\+"\.js(?:\?v=[0-9a-f]+)?"/g;
+        if (chunkLoaderRe.test(app)) {
+            app = app.replace(/\[e\]\+"\.js(?:\?v=[0-9a-f]+)?"/g, `[e]+".js?v=${token}"`);
+        }
         if (app !== before) {
             writeFileSync(appPath, app);
             console.log(`cache-bust: chunk loader patched in ${appMatch[1]} (?v=${token})`);
         } else if (!app.includes(`?v=${token}`)) {
             console.warn('cache-bust: chunk loader pattern not found (bundle changed?)');
+        } else {
+            console.log(`cache-bust: chunk loader already at ?v=${token}`);
         }
         const appRe = new RegExp(`src="/js/${appMatch[1].replace(/\./g, '\\.')}(\\?v=[0-9a-f]+)?"`);
         const nextHtml = html.replace(appRe, `src="/js/${appMatch[1]}?v=${token}"`);
