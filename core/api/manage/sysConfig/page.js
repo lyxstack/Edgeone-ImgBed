@@ -1,4 +1,5 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { invalidateConfigCache } from '../../../utils/configCache.js';
 
 export async function handle(context) {
     // 页面设置相关，GET方法读取设置，POST方法保存设置
@@ -32,6 +33,7 @@ export async function handle(context) {
 
         // 写入数据库
         await db.put('manage@sysConfig@page', JSON.stringify(settings))
+        invalidateConfigCache('sysconfig:page')
 
         return new Response(JSON.stringify(settings), {
             headers: {

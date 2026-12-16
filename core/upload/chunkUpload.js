@@ -1,6 +1,6 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ======= 客户端分块上传处理 ======= */
-import { createResponse, checkUploadFormat, selectConsistentChannel, getUploadIp, getIPAddress, buildUniqueFileId, endUpload } from './uploadTools';
+import { createResponse, checkUploadFormat, selectConsistentChannel, getUploadIp, getIPAddress, buildUniqueFileId, endUpload, addTiming } from './uploadTools';
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from '../../deploy/edgeone/s3.js';
@@ -93,7 +93,9 @@ export async function handleChunkUpload(context) {
     const db = getDatabase(env);
 
     // 解析表单数据
+    let stageStart = Date.now();
     const formdata = await request.formData();
+    addTiming(context, 'formdata', stageStart);
     context.formdata = formdata;
 
     try {
@@ -109,8 +111,10 @@ export async function handleChunkUpload(context) {
         }
 
         // 验证上传会话
+        stageStart = Date.now();
         const sessionKey = `upload_session_${uploadId}`;
         const sessionData = await db.get(sessionKey);
+        addTiming(context, 'chunk-session', stageStart);
         if (!sessionData) {
             return createResponse('Error: Invalid or expired upload session', { status: 400 });
         }
@@ -165,17 +169,21 @@ export async function handleChunkUpload(context) {
         // KV 仅需保存状态与结果，省掉一次约 900KB 的大值写入（EdgeOne KV 单值上限 1MB，大值写入很慢）。
         const { usingD1 } = checkDatabaseConfig(env);
         const stagedS3 = isStagedS3Upload(env, uploadChannel) && !usingD1;
+        stageStart = Date.now();
         await db.put(chunkKey, stagedS3 ? chunkData : '', {
             metadata: initialChunkMetadata,
             expirationTtl: 3600 // 1小时过期
         });
+        addTiming(context, 'chunk-initput', stageStart);
 
         // 同步上传分块到存储端，添加超时保护
+        stageStart = Date.now();
         if (stagedS3) {
             await markChunkStoredInKv(db, chunkKey, chunkData, initialChunkMetadata, chunkData.byteLength);
         } else {
             await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
         }
+        addTiming(context, 'chunk-upload', stageStart);
 
         return createResponse(JSON.stringify({
             success: true,
@@ -1071,12 +1079,11 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
 
 // 检查分块上传状态
 export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
-    const chunkStatuses = [];
     const currentTime = Date.now();
-
     const db = getDatabase(env);
 
-    for (let i = 0; i < totalChunks; i++) {
+    // 并发读取所有分块状态：分块较多时串行 KV 读取会线性放大合并耗时
+    return await Promise.all(Array.from({ length: totalChunks }, async (_, i) => {
         const chunkKey = `chunk_${uploadId}_${i.toString().padStart(3, '0')}`;
         try {
             const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
@@ -1115,7 +1122,7 @@ export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
                     hasData = (chunkRecord.value && chunkRecord.value.byteLength > 0);
                 }
 
-                chunkStatuses.push({
+                return {
                     index: i,
                     key: chunkKey,
                     status: status,
@@ -1128,27 +1135,25 @@ export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
                     timeoutThreshold: chunkRecord.metadata.timeoutThreshold,
                     uploadChannel: chunkRecord.metadata.uploadChannel,
                     isTimeout: status === 'timeout'
-                });
-            } else {
-                chunkStatuses.push({
-                    index: i,
-                    key: chunkKey,
-                    status: 'missing',
-                    hasData: false
-                });
+                };
             }
+            return {
+                index: i,
+                key: chunkKey,
+                status: 'missing',
+                hasData: false
+            };
         } catch (error) {
-            chunkStatuses.push({
+            return {
                 index: i,
                 key: chunkKey,
                 status: 'error',
                 error: error.message,
                 hasData: false
-            });
+            };
         }
-    }
+    }));
 
-    return chunkStatuses;
 }
 
 

@@ -1,6 +1,7 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { AI_CONFIG_KEY, getAIConfig, prepareAIConfig, publicAIConfig } from '../../../utils/ai/config.js';
 import { APIError, json, readJSON, errorResponse } from '../../../utils/apiResponse.js';
+import { invalidateConfigCache } from '../../../utils/configCache.js';
 
 export async function handle(context) {
     try {
@@ -12,6 +13,7 @@ export async function handle(context) {
         const config = await prepareAIConfig(input, old, context.env);
         config.revision = old.revision + 1;
         await getDatabase(context.env).put(AI_CONFIG_KEY, JSON.stringify(config));
+        invalidateConfigCache('sysconfig:ai');
         return json(publicAIConfig(config, context.env));
     } catch (error) { return errorResponse(error); }
 }

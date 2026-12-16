@@ -1,4 +1,5 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { invalidateConfigCache } from '../../../utils/configCache.js';
 
 export async function handle(context) {
     // Contents of context object
@@ -30,6 +31,7 @@ export async function handle(context) {
         //将ip添加到list中
         list.push(ip);
         await db.put("manage@blockipList", list.join(","));
+        invalidateConfigCache("blockipList");
         return new Response('Add ip to block list successfully', { status: 200 });
     } catch (e) {
         return new Response('Add ip to block list failed', { status: 500 });

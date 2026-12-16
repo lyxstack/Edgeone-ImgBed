@@ -1,6 +1,6 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ========== 分块合并处理 ========== */
-import { createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
+import { createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder, addTiming } from './uploadTools';
 import { retryFailedChunks, cleanupFailedMultipartUploads, checkChunkUploadStatuses, cleanupChunkData, cleanupUploadSession, isStagedS3Upload } from './chunkUpload';
 import { CompleteMultipartUploadCommand, PutObjectCommand } from '../../deploy/edgeone/s3.js';
 import { getDatabase } from '../utils/databaseAdapter.js';
@@ -14,7 +14,9 @@ export async function handleChunkMerge(context) {
     const db = getDatabase(env);
 
     // 解析表单数据
+    let stageStart = Date.now();
     const formdata = await request.formData();
+    addTiming(context, 'formdata', stageStart);
     context.formdata = formdata;
 
     let uploadId, totalChunks, originalFileName, originalFileType, uploadChannel;
@@ -29,8 +31,10 @@ export async function handleChunkMerge(context) {
         }
 
         // 验证上传会话
+        stageStart = Date.now();
         const sessionKey = `upload_session_${uploadId}`;
         const sessionData = await db.get(sessionKey);
+        addTiming(context, 'merge-session', stageStart);
         if (!sessionData) {
             return createResponse('Error: Invalid or expired upload session', { status: 400 });
         }
@@ -64,11 +68,13 @@ export async function handleChunkMerge(context) {
         context.specifiedChannelName = channelName;
 
         // 文件有效期由后端按设置决定（合并请求需携带与初始化时相同的 expire 参数）
+        stageStart = Date.now();
         const expiry = await resolveUploadExpiry(context);
         if (expiry.error) {
             return createResponse(expiry.error, { status: 400 });
         }
         context.fileExpiresAt = expiry.expiresAt;
+        addTiming(context, 'merge-expiry', stageStart);
 
         // 开始合并处理（分片状态在 handleChannelBasedMerge 内统一读取一次，
         // 这里不再重复遍历 KV 读取每个分片状态，减少合并延迟）
@@ -110,14 +116,18 @@ async function startMerge(context, uploadId, totalChunks, originalFileName, orig
         console.log(`Merge status: ${JSON.stringify(mergeStatus)}`);
 
         // 同步执行合并
+        const mergeStart = Date.now();
         const result = await handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
+        addTiming(context, 'merge-channel', mergeStart);
 
         if (result.success) {
+            const cleanupStart = Date.now();
             // 清理临时分块数据
             await cleanupChunkData(env, uploadId, totalChunks);
 
             // 清理上传会话
             await cleanupUploadSession(env, uploadId);
+            addTiming(context, 'merge-cleanup', cleanupStart);
 
             // 构建公开访问链接（使用 urlPrefix 配置）
             if (result.result && result.result.length > 0) {
@@ -183,7 +193,9 @@ async function handleChannelBasedMerge(context, uploadId, totalChunks, originalF
         }
 
         // 收集所有已上传的分块信息
+        const statusStart = Date.now();
         const chunkStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
+        addTiming(context, 'chunk-status', statusStart);
         let completedChunks = chunkStatuses.filter(chunk => chunk.status === 'completed');
         let uploadingChunks = chunkStatuses.filter(chunk =>
             chunk.status === 'uploading' ||

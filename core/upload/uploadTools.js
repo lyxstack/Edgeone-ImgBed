@@ -5,6 +5,14 @@ import { getDatabase } from '../utils/databaseAdapter.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
 import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
 import { autoTagUploadedFile } from '../utils/ai/uploadTags.js';
+import { cachedConfigJson } from '../utils/configCache.js';
+
+// 记录上传链路的分段耗时（仅在请求带 ?timing=1 时输出到 Server-Timing 响应头）
+export function addTiming(context, label, startedAt) {
+    if (context?.timings) {
+        context.timings.push(`${label};dur=${Math.max(0, Date.now() - startedAt)}`);
+    }
+}
 export { isExtValid, resolveFileExt } from '../utils/mimeTypes.js';
 
 // 统一的响应创建函数
@@ -416,14 +424,12 @@ export function getUploadIp(request, context) {
 // 检查上传IP是否被封禁
 export async function isBlockedUploadIp(env, uploadIp) {
     try {
-        const db = getDatabase(env);
-
-        let list = await db.get("manage@blockipList");
-        if (list == null) {
-            list = [];
-        } else {
-            list = list.split(",");
-        }
+        // 封禁列表与上传无关地频繁读取，3 秒内存缓存（管理端修改时立即失效）
+        const list = await cachedConfigJson('blockipList', async () => {
+            const db = getDatabase(env);
+            const raw = await db.get("manage@blockipList");
+            return raw ? raw.split(",") : [];
+        });
 
         return list.includes(uploadIp);
     } catch (error) {

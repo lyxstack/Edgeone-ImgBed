@@ -41,7 +41,9 @@ let lastOpportunisticRun = 0;
  */
 export async function resolveUploadExpiry(context) {
     const { env, request, url } = context;
-    const { fileExpiry } = await fetchUploadConfig(env);
+    // 上传入口已加载过 uploadConfig 时直接复用，避免解析有效期再读一次 KV
+    const uploadConfig = context.uploadConfig || await fetchUploadConfig(env);
+    const fileExpiry = uploadConfig.fileExpiry;
     if (!fileExpiry?.enabled) {
         return { expiresAt: null };
     }

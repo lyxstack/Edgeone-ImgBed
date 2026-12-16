@@ -4,6 +4,7 @@ import { getPageConfig } from '../api/manage/sysConfig/page.js';
 import { getOthersConfig } from '../api/manage/sysConfig/others.js';
 import { getDatabase } from './databaseAdapter.js';
 import { getIndexMeta } from './indexManager.js';
+import { cachedConfigJson } from './configCache.js';
 
 /**
  * 根据容量限制过滤渠道
@@ -56,7 +57,8 @@ async function filterChannelsByQuota(context, channels) {
 export async function fetchUploadConfig(env, context = null) {
     try {
         const db = getDatabase(env);
-        const settings = await getUploadConfig(db, env);
+        // 3 秒内存缓存：同一次上传/合并内多次读取配置不再重复打 KV
+        const settings = await cachedConfigJson('sysconfig:upload', () => getUploadConfig(db, env));
         // 去除 已禁用 的渠道
         settings.telegram.channels = settings.telegram.channels.filter((channel) => channel.enabled);
         settings.cfr2.channels = settings.cfr2.channels.filter((channel) => channel.enabled);
@@ -91,7 +93,7 @@ export async function fetchUploadConfig(env, context = null) {
 export async function fetchSecurityConfig(env, options = {}) {
     try {
         const db = getDatabase(env);
-        const settings = await getSecurityConfig(db, env);
+        const settings = await cachedConfigJson('sysconfig:security', () => getSecurityConfig(db, env));
         return settings;
     } catch (error) {
         console.error('Failed to fetch security config:', error);
@@ -128,7 +130,7 @@ export async function fetchSecurityConfig(env, options = {}) {
 export async function fetchPageConfig(env) {
     try {
         const db = getDatabase(env);
-        const settings = await getPageConfig(db, env);
+        const settings = await cachedConfigJson('sysconfig:page', () => getPageConfig(db, env));
         return settings;
     } catch (error) {
         console.error('Failed to fetch page config:', error);
@@ -140,7 +142,7 @@ export async function fetchPageConfig(env) {
 export async function fetchOthersConfig(env) {
     try {
         const db = getDatabase(env);
-        const settings = await getOthersConfig(db, env);
+        const settings = await cachedConfigJson('sysconfig:others', () => getOthersConfig(db, env));
         return settings;
     } catch (error) {
         console.error('Failed to fetch others config:', error);

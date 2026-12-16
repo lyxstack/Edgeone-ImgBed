@@ -183,25 +183,36 @@ export class EdgeKVNamespace {
   }
 
   async get(key, options = {}) {
-    if (await this._isExpired(key)) {
-      await this._clearExpired(key);
-      return null;
-    }
     const type = options && options.type ? options.type : null;
-    const value = await safeGet(this.raw, dataKey(key), type);
+    // TTL 键与数据键并行读取：原实现先读 TTL 再读数据，每次读都翻倍 KV 往返延迟
+    const [ttlRaw, value] = await Promise.all([
+      safeGet(this.raw, ttlKey(key), 'text'),
+      safeGet(this.raw, dataKey(key), type),
+    ]);
+    if (ttlRaw != null) {
+      const expiresAt = Number(ttlRaw);
+      if (Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+        await this._clearExpired(key);
+        return null;
+      }
+    }
     return value === undefined ? null : value;
   }
 
   async getWithMetadata(key, options = {}) {
-    if (await this._isExpired(key)) {
-      await this._clearExpired(key);
-      return { value: null, metadata: null };
-    }
     const type = options && options.type ? options.type : null;
-    const [value, metadata] = await Promise.all([
+    const [ttlRaw, value, metadata] = await Promise.all([
+      safeGet(this.raw, ttlKey(key), 'text'),
       safeGet(this.raw, dataKey(key), type),
       this._readMeta(key),
     ]);
+    if (ttlRaw != null) {
+      const expiresAt = Number(ttlRaw);
+      if (Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+        await this._clearExpired(key);
+        return { value: null, metadata: null };
+      }
+    }
     if (value === null) {
       return { value: null, metadata: null };
     }

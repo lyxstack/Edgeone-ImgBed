@@ -4,7 +4,7 @@ import { fetchUploadConfig, fetchSecurityConfig, fetchPageConfig } from "../util
 import {
     createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, resolveFileExt,
     moderateContent, purgeCDNCache, isBlockedUploadIp, buildUniqueFileId, endUpload, getImageDimensions,
-    sanitizeUploadFolder
+    sanitizeUploadFolder, addTiming
 } from "./uploadTools";
 import { getFileTypeCategory, normalizeMimeType, resolveFileType } from "../utils/mimeTypes.js";
 import { initializeChunkedUpload, handleChunkUpload, uploadLargeFileToTelegram, handleCleanupRequest } from "./chunkUpload";
@@ -24,45 +24,63 @@ export async function handle(context) {  // Contents of context object
     // 解析请求的URL，存入 context
     const url = new URL(request.url);
     context.url = url;
+    // 仅在 ?timing=1 时采集分段耗时，通过 Server-Timing 响应头返回，便于排查上传慢在哪一步
+    context.timings = url.searchParams.get('timing') === '1' ? [] : null;
+    const finish = (response) => {
+        if (context.timings && response && response.headers) {
+            try { response.headers.set('Server-Timing', context.timings.join(', ')); } catch { /* ignore */ }
+        }
+        return response;
+    };
 
     // 读取各项配置，存入 context
+    let stageStart = Date.now();
     const securityConfig = await fetchSecurityConfig(env);
+    addTiming(context, 'cfg-security', stageStart);
+    stageStart = Date.now();
     const uploadConfig = await fetchUploadConfig(env, context);
+    addTiming(context, 'cfg-upload', stageStart);
 
     context.securityConfig = securityConfig;
     context.uploadConfig = uploadConfig;
 
     // 鉴权
+    stageStart = Date.now();
     const requiredPermission = 'upload';
     if (!await userAuthCheck(env, url, request, requiredPermission)) {
         return UnauthorizedResponse('Unauthorized');
     }
+    addTiming(context, 'auth', stageStart);
 
     // 获得上传IP
+    stageStart = Date.now();
     const uploadIp = getUploadIp(request, context);
     // 判断上传ip是否被封禁
     const isBlockedIp = await isBlockedUploadIp(env, uploadIp);
     if (isBlockedIp) {
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
+    addTiming(context, 'blockip', stageStart);
 
     // 检查是否为清理请求
     const cleanupRequest = url.searchParams.get('cleanup') === 'true';
     if (cleanupRequest) {
         const uploadId = url.searchParams.get('uploadId');
         const totalChunks = parseInt(url.searchParams.get('totalChunks')) || 0;
-        return await handleCleanupRequest(context, uploadId, totalChunks);
+        return finish(await handleCleanupRequest(context, uploadId, totalChunks));
     }
 
     // 检查是否为初始化分块上传请求
     const initChunked = url.searchParams.get('initChunked') === 'true';
     if (initChunked) {
         // 分块上传在开始前校验有效期参数，避免传完所有分块才在合并时被拒绝
+        stageStart = Date.now();
         const expiry = await resolveUploadExpiry(context);
         if (expiry.error) {
             return createResponse(expiry.error, { status: 400 });
         }
-        return await initializeChunkedUpload(context);
+        addTiming(context, 'expiry', stageStart);
+        return finish(await initializeChunkedUpload(context));
     }
 
     // 检查是否为分块上传
@@ -71,14 +89,14 @@ export async function handle(context) {  // Contents of context object
 
     if (isChunked) {
         if (isMerge) {
-            return await handleChunkMerge(context);
+            return finish(await handleChunkMerge(context));
         } else {
-            return await handleChunkUpload(context);
+            return finish(await handleChunkUpload(context));
         }
     }
 
     // 处理非分块文件上传
-    return await processFileUpload(context);
+    return finish(await processFileUpload(context));
 }
 
 
@@ -87,7 +105,9 @@ async function processFileUpload(context, formdata = null) {
     const { request, url } = context;
 
     // 解析表单数据
+    let stageStart = Date.now();
     formdata = formdata || await request.formData();
+    addTiming(context, 'formdata', stageStart);
 
     // 将 formdata 存储在 context 中
     context.formdata = formdata;
@@ -200,10 +220,12 @@ async function processFileUpload(context, formdata = null) {
     }
 
     // 文件有效期由后端按设置决定
+    stageStart = Date.now();
     const expiry = await resolveUploadExpiry(context);
     if (expiry.error) {
         return createResponse(expiry.error, { status: 400 });
     }
+    addTiming(context, 'expiry', stageStart);
     if (expiry.expiresAt) {
         metadata.ExpiresAt = expiry.expiresAt;
         context.fileExpiresAt = expiry.expiresAt;
@@ -212,7 +234,9 @@ async function processFileUpload(context, formdata = null) {
     const fileExt = resolveFileExt(fileName, fileType);
 
     // 构建文件ID
+    stageStart = Date.now();
     const fullId = await buildUniqueFileId(context, fileName, fileType);
+    addTiming(context, 'build-id', stageStart);
 
     // 获得返回链接格式, default为返回/file/id, full为返回完整链接
     const returnFormat = url.searchParams.get('returnFormat') || 'default';
@@ -529,9 +553,10 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
     // 上传文件到 Telegram
     let res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
     try {
+        let stageStart = Date.now();
         const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type);
+        addTiming(context, 'tg-send', stageStart);
         const fileInfo = telegramAPI.getFileInfo(response);
-        const filePath = await telegramAPI.getFilePath(fileInfo.file_id);
         const id = fileInfo.file_id;
         // 更新FileSize
         metadata.FileSize = (fileInfo.file_size / 1024 / 1024).toFixed(2);
@@ -539,11 +564,18 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
         // 将响应返回给客户端
         res = buildUploadResponse(context, returnLink);
 
-
-        // 图像审查（使用代理域名或官方域名）
-        const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
-        const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
-        metadata.Label = await moderateContent(env, moderateUrl);
+        // 只有开启内容审查时才需要取 filePath（经代理再访问一次 Telegram），关闭时跳过这次往返
+        const moderateCfg = context.securityConfig?.upload?.moderate;
+        if (moderateCfg && moderateCfg.enabled) {
+            stageStart = Date.now();
+            const filePath = await telegramAPI.getFilePath(id);
+            const moderateDomain = tgProxyUrl ? `https://${tgProxyUrl}` : 'https://api.telegram.org';
+            const moderateUrl = `${moderateDomain}/file/bot${tgBotToken}/${filePath}`;
+            metadata.Label = await moderateContent(env, moderateUrl);
+            addTiming(context, 'moderate', stageStart);
+        } else {
+            metadata.Label = 'None';
+        }
 
         // 更新metadata，写入KV数据库
         try {
@@ -551,9 +583,11 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
             metadata.ChannelName = tgChannel.name;
 
             metadata.TgFileId = id;
+            stageStart = Date.now();
             await db.put(fullId, "", {
                 metadata: metadata,
             });
+            addTiming(context, 'db-put', stageStart);
         } catch (error) {
             res = createResponse('Error: Failed to write to KV database', { status: 500 });
         }

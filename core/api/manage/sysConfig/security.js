@@ -2,6 +2,7 @@ import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { hashPassword, isHashed } from '../../../utils/auth/passwordHash.js';
 import { destroySessionsByAuthType } from '../../../utils/auth/sessionManager.js';
 import { normalizeSessionMaxAgeDays } from '../../../utils/auth/sessionConfig.js';
+import { invalidateConfigCache } from '../../../utils/configCache.js';
 
 export async function handle(context) {
     // 安全设置相关，GET方法读取设置，POST方法保存设置
@@ -115,6 +116,7 @@ export async function handle(context) {
 
         // 写入数据库
         await db.put('manage@sysConfig@security', JSON.stringify(settings))
+        invalidateConfigCache('sysconfig:security')
 
         // 密码变更后清除对应类型的所有会话
         if (userPasswordChanged) {

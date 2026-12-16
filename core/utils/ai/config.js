@@ -1,5 +1,6 @@
 import { getDatabase } from '../databaseAdapter.js';
 import { APIError } from '../apiResponse.js';
+import { cachedConfigJson } from '../configCache.js';
 import { DEFAULT_TAG_PROMPT, TAG_PROMPT_ID } from './capabilities.js';
 
 export const AI_CONFIG_KEY = 'manage@sysConfig@ai';
@@ -89,10 +90,12 @@ export function normalizeAIConfig(input, env = {}) {
 }
 
 export async function getAIConfig(env) {
-    const value = await getDatabase(env).get(AI_CONFIG_KEY);
-    if (!value) return defaultAIConfig();
-    try { return JSON.parse(value); }
-    catch { throw new APIError('INVALID_CONFIG', 'Saved AI settings are invalid.', 503); }
+    return await cachedConfigJson('sysconfig:ai', async () => {
+        const value = await getDatabase(env).get(AI_CONFIG_KEY);
+        if (!value) return defaultAIConfig();
+        try { return JSON.parse(value); }
+        catch { throw new APIError('INVALID_CONFIG', 'Saved AI settings are invalid.', 503); }
+    });
 }
 
 export function maskAPIKey(apiKey) {

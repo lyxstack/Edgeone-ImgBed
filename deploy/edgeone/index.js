@@ -221,13 +221,19 @@ async function executeChain(middlewares, handler, context) {
  */
 export async function handleRequest(eventContext) {
     const context = toPagesContext(eventContext);
+    let timingRequested = false;
+    try { timingRequested = new URL(context.request.url).searchParams.get('timing') === '1'; } catch { /* ignore */ }
     try {
         const response = await dispatch(context.request, context.env, {
             waitUntil: context.waitUntil,
             passThroughOnException: () => {},
         });
         // 等待后台任务（上传后的索引写入等）完成再返回，避免响应返回后任务被运行时终止
+        const flushStart = Date.now();
         await context.flushPendingTasks();
+        if (timingRequested && response && response.headers) {
+            try { response.headers.set('x-eo-flush-ms', String(Date.now() - flushStart)); } catch { /* ignore */ }
+        }
         return response;
     } finally {
         await context.flushPendingTasks();
