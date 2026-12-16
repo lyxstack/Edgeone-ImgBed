@@ -1,0 +1,23 @@
+.wrangler/*
+data/*
+node_modules
+.tmp/
+/wrangler.toml
+/deploy/worker/worker-secrets.json
+.DS_Store
+
+*.sqlite
+*.sqlite-*
+
+.kiro/
+.vscode/
+.claude/
+.agents/
+
+# Tencent Cloud EdgeOne
+.env
+.edgeone/*
+.tef_dist/*
+  
+# 上游同步临时产物
+.upstream-sync/

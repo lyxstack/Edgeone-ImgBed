@@ -1,0 +1,11 @@
+{
+  "name": "yongshizhen-imgbed",
+  "version": "2.7.9",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/patch-frontend-edgeone.mjs",
+    "migrate": "node scripts/migrate-cf-kv.mjs"
+  },
+  "dependencies": {}
+}
