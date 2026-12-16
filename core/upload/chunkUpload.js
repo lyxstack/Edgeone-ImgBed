@@ -344,6 +344,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
         for (let retry = 0; retry < MAX_RETRIES; retry++) {
             // 根据渠道上传分块
             let uploadResult = null;
+            const attemptStart = Date.now();
 
             if (uploadChannel === 'cfr2') {
                 uploadResult = await uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
@@ -355,8 +356,10 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                 uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
             }
 
+            addTiming(context, 'chunk-attempt', attemptStart);
             if (uploadResult && uploadResult.success) {
                 // 上传成功，更新状态并保存上传信息
+                const statusPutStart = Date.now();
                 const updatedMetadata = {
                     ...chunkMetadata,
                     status: 'completed',
@@ -369,6 +372,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                     metadata: updatedMetadata,
                     expirationTtl: 3600 // 1小时过期
                 });
+                addTiming(context, 'chunk-statusput', statusPutStart);
 
                 console.log(`Chunk ${chunkIndex} uploaded successfully to ${uploadChannel}`);
 

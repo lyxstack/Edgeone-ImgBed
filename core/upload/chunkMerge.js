@@ -218,7 +218,9 @@ async function handleChannelBasedMerge(context, uploadId, totalChunks, originalF
         if (failedChunks.length > 0) {
             console.log(`Retrying ${failedChunks.length} failed chunks...`);
             // 同步重试（await）
+            const retryStart = Date.now();
             await retryFailedChunks(context, failedChunks, uploadChannel);
+            addTiming(context, 'merge-retry', retryStart);
 
             // 重新检查状态
             const updatedStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
@@ -542,7 +544,9 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         }));
 
         // 生成 finalFileId
+        let stageStart = Date.now();
         const finalFileId = await buildUniqueFileId(context, metadata.FileName, metadata.FileType);
+        addTiming(context, 'merge-buildid', stageStart);
 
         // 更新metadata
         metadata.Channel = "TelegramNew";
@@ -556,7 +560,9 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         const chunksData = JSON.stringify(chunks);
 
         // 写入数据库
+        stageStart = Date.now();
         await db.put(finalFileId, chunksData, { metadata });
+        addTiming(context, 'merge-dbput', stageStart);
 
         // 异步结束上传
         waitUntil(endUpload(context, finalFileId, metadata));
