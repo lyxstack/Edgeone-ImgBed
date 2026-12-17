@@ -1,4 +1,4 @@
-# yongshizhen-imgbed — CloudFlare ImgBed 的 EdgeOne 部署版
+# edgeone-imgbed — CloudFlare ImgBed 的 EdgeOne 部署版
 
 将 [MarSeventh/CloudFlare-ImgBed](https://github.com/MarSeventh/CloudFlare-ImgBed)（v2.7.9）适配到 **腾讯云 EdgeOne Makers（Pages）** 的版本，可直接通过 Git 仓库导入部署，并附带从原 Cloudflare KV 版迁移数据到 EdgeOne KV 的脚本。
 
@@ -15,6 +15,7 @@
 ## 一、部署到 EdgeOne（Git 导入）
 
 仓库地址：`https://github.com/lyxstack/yongshizhen-imgbed`（公开）
+EdgeOne 项目名称：`edgeone-imgbed`（仓库名仍为 `yongshizhen-imgbed`，不影响构建与部署）
 
 ### 1. 导入项目
 
