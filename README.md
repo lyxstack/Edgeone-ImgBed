@@ -1,4 +1,4 @@
-# edgeone-imgbed — CloudFlare ImgBed 的 EdgeOne 部署版
+# Edgeone-ImgBed — CloudFlare ImgBed 的 EdgeOne 部署版
 
 将 [MarSeventh/CloudFlare-ImgBed](https://github.com/MarSeventh/CloudFlare-ImgBed)（v2.7.9）适配到 **腾讯云 EdgeOne Makers（Pages）** 的版本，可直接通过 Git 仓库导入部署，并附带从原 Cloudflare KV 版迁移数据到 EdgeOne KV 的脚本。
 
@@ -14,13 +14,13 @@
 
 ## 一、部署到 EdgeOne（Git 导入）
 
-仓库地址：`https://github.com/lyxstack/yongshizhen-imgbed`（公开）
-EdgeOne 项目名称：`edgeone-imgbed`（仓库名仍为 `yongshizhen-imgbed`，不影响构建与部署）
+仓库地址：`https://github.com/lyxstack/Edgeone-ImgBed`（公开）
+EdgeOne 项目名称：`yongshizhen-imgbed`
 
 ### 1. 导入项目
 
 1. 登录 [EdgeOne Makers 控制台](https://console.cloud.tencent.com/edgeone/makers)（国际站为 [EdgeOne Makers](https://pages.edgeone.ai)）。
-2. 选择「从 Git 仓库导入 / 创建项目」，授权并选择仓库 `lyxstack/yongshizhen-imgbed`，分支 `main`。
+2. 选择「从 Git 仓库导入 / 创建项目」，授权并选择仓库 `lyxstack/Edgeone-ImgBed`，分支 `main`。
 3. 构建配置（仓库已有 `edgeone.json`，通常会自动识别；若需手填）：
    - 根目录：`/`
    - 构建命令：`npm run build`
@@ -28,7 +28,7 @@ EdgeOne 项目名称：`edgeone-imgbed`（仓库名仍为 `yongshizhen-imgbed`�
    - 安装命令：`npm install --workspaces=false --omit=dev --no-audit --no-fund`（项目无运行时依赖，很快）
 4. 点击部署，等待首次构建完成（约 1–3 分钟）。
 
-> 也可以直接访问控制台“新建项目”并带上仓库地址：`https://console.cloud.tencent.com/edgeone/makers/new?repository-url=https://github.com/lyxstack/yongshizhen-imgbed`。如果入口改版，按上面的手动导入步骤操作即可。
+> 也可以直接访问控制台“新建项目”并带上仓库地址：`https://console.cloud.tencent.com/edgeone/makers/new?repository-url=https://github.com/lyxstack/Edgeone-ImgBed`。如果入口改版，按上面的手动导入步骤操作即可。
 
 ### 2. 创建并绑定 KV（必须）
 
@@ -85,7 +85,7 @@ EdgeOne 项目名称：`edgeone-imgbed`（仓库名仍为 `yongshizhen-imgbed`�
 前提：旧 CF 图床仍可访问，且你知道原后台管理员账号密码（如果旧站未配置管理员，可省略账号密码）。
 
 ```bash
-cd yongshizhen-imgbed
+cd Edgeone-ImgBed
 node scripts/migrate-cf-kv.mjs \
   --source-url https://你的CF图床域名 \
   --source-username 原后台账号 --source-password '原后台密码' \
