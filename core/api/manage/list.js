@@ -109,6 +109,22 @@ export async function handle(context) {
         if (action === 'dbg') {
             const db = getDatabase(context.env);
             const mode = url.searchParams.get('mode') || 'seq';
+            if (mode === 'ops') {
+                const kv = context.env.img_url;
+                const raw = kv.raw || kv;
+                const s = Date.now();
+                const r = await raw.list({ prefix: 'manage_0040xindex_0040xoperation_u', limit: 256 });
+                return new Response(JSON.stringify({ t: Date.now() - s, count: (r.keys || []).length, complete: r.complete, cursor: r.cursor || null, sample: (r.keys || []).slice(0, 5) }), {
+                    headers: { "Content-Type": "application/json", ...corsHeaders }
+                });
+            }
+            if (mode === 'eff') {
+                const s = Date.now();
+                const idx = await readIndex(context, { count: 1 });
+                return new Response(JSON.stringify({ t: Date.now() - s, success: idx.success, totalCount: idx.totalCount, returned: idx.files?.length, sample: idx.files?.[0]?.id }), {
+                    headers: { "Content-Type": "application/json", ...corsHeaders }
+                });
+            }
             const n = parseInt(url.searchParams.get('n'), 10) || 2;
             const t0 = Date.now();
             const metaStr = await db.get('manage@index@meta');
