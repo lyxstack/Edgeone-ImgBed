@@ -2118,28 +2118,17 @@ async function promiseLimit(tasks, concurrency = BATCH_SIZE) {
 async function saveChunkedIndex(context, index) {
     const { env } = context;
     const db = getDatabase(env);
-    const chunkSize = env?.EDGEONE_RUNTIME === '1' ? EDGE_INDEX_CHUNK_SIZE : getIndexChunkSize(env);
-    
+    const edgeRuntime = env?.EDGEONE_RUNTIME === '1';
+    const chunkSize = edgeRuntime ? EDGE_INDEX_CHUNK_SIZE : getIndexChunkSize(env);
+
     try {
         const files = index.files || [];
-        const chunks = [];
-        
-        // 将文件数组分块
-        for (let i = 0; i < files.length; i += chunkSize) {
-            const chunk = files.slice(i, i + chunkSize);
-            chunks.push(chunk);
-        }
-        
-        // 计算各渠道容量统计
         const channelStats = {};
         let totalSizeMB = 0;
-        
         for (const file of files) {
             const channelName = file.metadata?.ChannelName;
             const fileSize = parseFloat(file.metadata?.FileSize) || 0;
-            
             totalSizeMB += fileSize;
-            
             if (channelName) {
                 if (!channelStats[channelName]) {
                     channelStats[channelName] = { usedMB: 0, fileCount: 0 };
@@ -2148,31 +2137,67 @@ async function saveChunkedIndex(context, index) {
                 channelStats[channelName].fileCount += 1;
             }
         }
-        
-        // 保存索引元数据（包含容量统计）
+        const chunkCount = Math.ceil(files.length / chunkSize);
         const metadata = {
             lastUpdated: index.lastUpdated,
             totalCount: index.totalCount,
             totalSizeMB: Math.round(totalSizeMB * 100) / 100,
             channelStats,
             lastOperationId: index.lastOperationId,
-            chunkCount: chunks.length,
-            chunkSize: chunkSize
+            chunkCount,
+            chunkSize
         };
-        
-        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
-        
-        // 保存各个分块
+
+        if (edgeRuntime) {
+            // EdgeOne 单次请求资源有限：分块顺序写入新的 generation 前缀，全部成功后再原子切换元数据，
+            // 避免旧实现先改元数据再并发写入大分块时中途被运行时终止，导致新旧分块混用丢数据。
+            const oldMetaStr = await db.get(INDEX_META_KEY, { onlyData: true });
+            let oldGeneration = null;
+            let oldChunkCount = 0;
+            let oldChunkPrefix = `${INDEX_KEY}_`;
+            try {
+                const oldMeta = oldMetaStr ? JSON.parse(oldMetaStr) : null;
+                if (oldMeta) {
+                    oldChunkCount = Number(oldMeta.chunkCount) || 0;
+                    if (oldMeta.generation) {
+                        oldGeneration = oldMeta.generation;
+                        oldChunkPrefix = `${INDEX_KEY}_g${oldGeneration}_`;
+                    }
+                }
+            } catch { /* ignore */ }
+
+            const generation = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+            const newPrefix = `${INDEX_KEY}_g${generation}_`;
+            for (let i = 0; i < chunkCount; i += 1) {
+                const chunk = files.slice(i * chunkSize, (i + 1) * chunkSize);
+                const chunkStr = JSON.stringify(chunk);
+                await db.put(`${newPrefix}${i}`, chunkStr);
+            }
+            await db.put(INDEX_META_KEY, JSON.stringify({ ...metadata, generation }));
+            // 元数据已指向新 generation，旧分块删除失败不影响正确性
+            for (let i = 0; i < oldChunkCount; i += 1) {
+                try {
+                    await db.delete(`${oldChunkPrefix}${i}`, { onlyData: true });
+                } catch { /* ignore */ }
+            }
+            console.log(`Saved edge chunked index gen=${generation}: ${chunkCount} chunks, ${files.length} files`);
+            return true;
+        }
+
+        // 非 EdgeOne 运行时（Cloudflare KV / D1）：保持原有固定分块键
+        const chunks = [];
+        for (let i = 0; i < files.length; i += chunkSize) {
+            chunks.push(files.slice(i, i + chunkSize));
+        }
         const savePromises = chunks.map((chunk, chunkId) => {
             const chunkKey = `${INDEX_KEY}_${chunkId}`;
             return db.put(chunkKey, JSON.stringify(chunk));
         });
-        
         await Promise.all(savePromises);
-        
+        await db.put(INDEX_META_KEY, JSON.stringify(metadata));
         console.log(`Saved chunked index: ${chunks.length} chunks, ${files.length} total files, ${totalSizeMB.toFixed(2)} MB`);
         return true;
-        
+
     } catch (error) {
         console.error('Error saving chunked index:', error);
         return false;
@@ -2189,25 +2214,33 @@ async function loadChunkedIndex(context) {
     const db = getDatabase(env);
 
     try {
-        // 索引元数据与分块都不带 TTL，读取时跳过 TTL 键可省一半 KV 子请求
-        const metadataStr = await db.get(INDEX_META_KEY, { onlyData: true });
+        const edgeRuntime = env?.EDGEONE_RUNTIME === '1';
+        const readOpts = edgeRuntime ? { onlyData: true } : undefined;
+        const metadataStr = await db.get(INDEX_META_KEY, readOpts);
         if (!metadataStr) {
             throw new Error('Index metadata not found');
         }
         
         const metadata = JSON.parse(metadataStr);
         const files = [];
+        const chunkPrefix = metadata.generation
+            ? `${INDEX_KEY}_g${metadata.generation}_`
+            : `${INDEX_KEY}_`;
         
-        // 并行加载所有分块
+        // 并行加载所有分块；任一分块缺失/损坏都整体失败，避免静默丢记录后被写回造成数据丢失
         const loadPromises = [];
         for (let chunkId = 0; chunkId < metadata.chunkCount; chunkId++) {
-            const chunkKey = `${INDEX_KEY}_${chunkId}`;
+            const chunkKey = `${chunkPrefix}${chunkId}`;
             loadPromises.push(
-                db.get(chunkKey, { onlyData: true }).then(chunkStr => {
-                    if (chunkStr) {
-                        return JSON.parse(chunkStr);
+                db.get(chunkKey, readOpts).then(chunkStr => {
+                    if (!chunkStr) {
+                        throw new Error(`Index chunk missing: ${chunkKey}`);
                     }
-                    return [];
+                    const parsed = JSON.parse(chunkStr);
+                    if (!Array.isArray(parsed)) {
+                        throw new Error(`Index chunk invalid: ${chunkKey}`);
+                    }
+                    return parsed;
                 })
             );
         }
@@ -2216,9 +2249,7 @@ async function loadChunkedIndex(context) {
         
         // 合并所有分块
         chunks.forEach(chunk => {
-            if (Array.isArray(chunk)) {
-                files.push(...chunk);
-            }
+            files.push(...chunk);
         });
         
         const index = {
