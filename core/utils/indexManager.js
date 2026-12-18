@@ -475,17 +475,19 @@ export async function mergeOperationsToIndex(context, options = {}) {
  *   - 读索引时把挂起的原子操作在内存里叠加到最近一次快照上，不落盘；
  *   - 快照压缩由维护动作（/api/manage/list?action=merge-operations）显式触发。
  */
-const EDGE_OVERLAY_MAX_OPERATIONS = 2000;
-const EDGE_OVERLAY_CONCURRENCY = 30;
+const EDGE_OVERLAY_MAX_OPERATIONS = 200;
+const EDGE_OVERLAY_CONCURRENCY = 25;
+const EDGE_AUTO_MERGE_THRESHOLD = 60;
+const EDGE_MERGE_BATCH_LIMIT = 150;
 
 export function isEdgeOverlayMode(env) {
     return env?.EDGEONE_RUNTIME === '1';
 }
 
 /**
- * 读取 lastOperationId 之后的全部挂起操作（不设 30 条上限，供内存叠加使用）
+ * 列出 lastOperationId 之后的挂起操作 key（只读 key 名，不补读 metadata）
  */
-async function getAllPendingOperationsForOverlay(context, lastOperationId = null) {
+async function listPendingOperationNames(context, lastOperationId = null) {
     const db = getDatabase(context.env);
     const names = [];
     let cursor = null;
@@ -509,17 +511,23 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
     }
 
     names.sort();
-    const target = names.slice(0, EDGE_OVERLAY_MAX_OPERATIONS);
-    const operations = [];
+    return names;
+}
 
-    for (let i = 0; i < target.length; i += EDGE_OVERLAY_CONCURRENCY) {
-        const batch = target.slice(i, i + EDGE_OVERLAY_CONCURRENCY);
+/**
+ * 按 key 名并发读取操作日志（只读数据键，跳过 TTL 键）
+ */
+async function readOperationObjects(db, names) {
+    const operations = [];
+    for (let i = 0; i < names.length; i += EDGE_OVERLAY_CONCURRENCY) {
+        const batch = names.slice(i, i + EDGE_OVERLAY_CONCURRENCY);
         const results = await Promise.all(batch.map(async (name) => {
             try {
-                const raw = await db.get(name);
+                const raw = await db.get(name, { onlyData: true });
                 if (!raw) return null;
                 const operation = JSON.parse(raw);
                 operation.id = name.substring(OPERATION_KEY_PREFIX.length);
+                operation._key = name;
                 return operation;
             } catch (error) {
                 console.warn(`Failed to parse pending operation ${name}:`, error);
@@ -530,9 +538,96 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
             if (operation) operations.push(operation);
         }
     }
+    return operations;
+}
 
-    operations.sort((a, b) => a.timestamp - b.timestamp);
-    return { operations, truncated: names.length > target.length };
+/**
+ * 读取 lastOperationId 之后的挂起操作（供内存叠加使用）
+ */
+async function getAllPendingOperationsForOverlay(context, lastOperationId = null) {
+    const db = getDatabase(context.env);
+    const names = await listPendingOperationNames(context, lastOperationId);
+    const target = names.length > EDGE_OVERLAY_MAX_OPERATIONS
+        ? names.slice(names.length - EDGE_OVERLAY_MAX_OPERATIONS) // 超出上限时只叠加最新的操作，避免请求超限
+        : names;
+    const operations = await readOperationObjects(db, target);
+    operations.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    return { operations, truncated: names.length > target.length, totalPending: names.length };
+}
+
+/**
+ * 把一批挂起操作合并进分块索引快照并清理已处理的操作日志（EdgeOne 运行时后台维护用）
+ * 分批执行（默认每批 150 条）以保证单次请求的 KV 子请求数在安全范围内。
+ */
+export async function mergePendingOperationsBatch(context, options = {}) {
+    const limit = Math.max(1, Math.min(Number(options.limit) || EDGE_MERGE_BATCH_LIMIT, 200));
+    const db = getDatabase(context.env);
+    const currentIndex = await getIndex(context);
+    if (currentIndex.success === false) {
+        return { success: false, error: 'Failed to get current index' };
+    }
+
+    const allNames = await listPendingOperationNames(context, currentIndex.lastOperationId || null);
+    if (allNames.length === 0) {
+        return { success: true, processed: 0, remaining: 0, totalPending: 0 };
+    }
+
+    const batchNames = allNames.slice(0, limit);
+    const operations = await readOperationObjects(db, batchNames);
+    operations.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
+    let processed = 0;
+    let lastId = currentIndex.lastOperationId || null;
+    for (const operation of operations) {
+        try {
+            switch (operation.type) {
+                case 'add':
+                    applyAddOperation(currentIndex, operation.data);
+                    break;
+                case 'remove':
+                    applyRemoveOperation(currentIndex, operation.data);
+                    break;
+                case 'move':
+                    applyMoveOperation(currentIndex, operation.data);
+                    break;
+                case 'batch_add':
+                    applyBatchAddOperation(currentIndex, operation.data);
+                    break;
+                case 'batch_remove':
+                    applyBatchRemoveOperation(currentIndex, operation.data);
+                    break;
+                case 'batch_move':
+                    applyBatchMoveOperation(currentIndex, operation.data);
+                    break;
+                default:
+                    console.warn(`Unknown operation type: ${operation.type}`);
+                    break;
+            }
+            processed++;
+            lastId = operation.id;
+        } catch (error) {
+            console.error(`Error applying operation ${operation.id}:`, error);
+        }
+    }
+
+    if (processed > 0) {
+        currentIndex.lastUpdated = Date.now();
+        currentIndex.totalCount = currentIndex.files.length;
+        currentIndex.lastOperationId = lastId;
+        const saved = await saveChunkedIndex(context, currentIndex);
+        if (!saved) {
+            return { success: false, error: 'Failed to save chunked index', processed };
+        }
+        await cleanupOperations(context, batchNames.map(name => name.substring(OPERATION_KEY_PREFIX.length)), EDGE_OVERLAY_CONCURRENCY);
+    }
+
+    return {
+        success: true,
+        processed,
+        remaining: Math.max(0, allNames.length - processed),
+        totalPending: allNames.length,
+        lastOperationId: lastId,
+    };
 }
 
 /**
@@ -580,15 +675,24 @@ export function applyOperationsToIndexInMemory(index, operations) {
  */
 async function loadEffectiveIndex(context) {
     if (isEdgeOverlayMode(context.env)) {
-        const base = await getIndex(context);
+        let base = await getIndex(context);
         if (base.success === false) return base;
         try {
+            // 挂起操作过多时先合并一批进快照，避免单次请求叠加数百条操作导致函数超时/被运行时终止
+            const pendingNames = await listPendingOperationNames(context, base.lastOperationId || null);
+            if (pendingNames.length > EDGE_AUTO_MERGE_THRESHOLD) {
+                const merged = await mergePendingOperationsBatch(context, { limit: EDGE_MERGE_BATCH_LIMIT });
+                if (merged.success) {
+                    base = await getIndex(context);
+                    if (base.success === false) return base;
+                }
+            }
             const pending = await getAllPendingOperationsForOverlay(context, base.lastOperationId || null);
             if (pending.operations.length > 0) {
                 const applied = applyOperationsToIndexInMemory(base, pending.operations);
                 base.totalCount = base.files.length;
                 base.lastUpdated = Date.now();
-                console.log(`[edgeone-overlay] applied ${applied}/${pending.operations.length} pending operations${pending.truncated ? ' (truncated)' : ''}`);
+                console.log(`[edgeone-overlay] applied ${applied}/${pending.operations.length} pending operations${pending.truncated ? ' (truncated)' : ''} totalPending=${pending.totalPending}`);
             }
         } catch (error) {
             console.warn('Failed to apply pending operations in memory:', error);
@@ -1675,6 +1779,7 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
 
     try {
         console.log(`Cleaning up ${operationIds.length} processed operations with concurrency ${concurrency}...`);
+        const onlyData = isEdgeOverlayMode(env);
         
         let deletedCount = 0;
         let errorCount = 0;
@@ -1684,7 +1789,7 @@ async function cleanupOperations(context, operationIds, concurrency = 10) {
             const operationKey = OPERATION_KEY_PREFIX + operationId;
             return async () => {
                 try {
-                    await db.delete(operationKey);
+                    await db.delete(operationKey, onlyData ? { onlyData: true } : undefined);
                     deletedCount++;
                 } catch (error) {
                     console.error(`Error deleting operation ${operationId}:`, error);

@@ -184,6 +184,11 @@ export class EdgeKVNamespace {
 
   async get(key, options = {}) {
     const type = options && options.type ? options.type : null;
+    // onlyData：已知该 key 没有 TTL（如索引操作日志）时跳过 TTL 键，减少一半 KV 子请求
+    if (options && options.onlyData === true) {
+      const value = await safeGet(this.raw, dataKey(key), type);
+      return value === undefined ? null : value;
+    }
     // TTL 键与数据键并行读取：原实现先读 TTL 再读数据，每次读都翻倍 KV 往返延迟
     const [ttlRaw, value] = await Promise.all([
       safeGet(this.raw, ttlKey(key), 'text'),
@@ -219,7 +224,11 @@ export class EdgeKVNamespace {
     return { value, metadata };
   }
 
-  async delete(key) {
+  async delete(key, options = {}) {
+    if (options && options.onlyData === true) {
+      await safeDelete(this.raw, dataKey(key));
+      return;
+    }
     await Promise.all([
       safeDelete(this.raw, dataKey(key)),
       safeDelete(this.raw, metaKey(key)),

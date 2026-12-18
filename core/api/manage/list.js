@@ -1,6 +1,6 @@
 import {
     readIndex, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
-    getIndexInfo, getIndexStorageStats
+    getIndexInfo, getIndexStorageStats, mergePendingOperationsBatch
 } from '../../utils/indexManager.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
@@ -101,6 +101,15 @@ export async function handle(context) {
         if (action === 'index-storage-stats') {
             const stats = await getIndexStorageStats(context);
             return new Response(JSON.stringify(stats), {
+                headers: { "Content-Type": "application/json", ...corsHeaders }
+            });
+        }
+
+        // EdgeOne 运行时：分批把挂起操作合并进索引快照（避免一次叠加过多导致 545）
+        if (action === 'merge-batch') {
+            const limit = parseInt(url.searchParams.get('limit'), 10) || 150;
+            const res = await mergePendingOperationsBatch(context, { limit });
+            return new Response(JSON.stringify(res), {
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
         }
