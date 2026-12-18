@@ -475,8 +475,8 @@ export async function mergeOperationsToIndex(context, options = {}) {
  *   - 读索引时把挂起的原子操作在内存里叠加到最近一次快照上，不落盘；
  *   - 快照压缩由维护动作（/api/manage/list?action=merge-operations）显式触发。
  */
-const EDGE_OVERLAY_MAX_OPERATIONS = 500;
-const EDGE_OVERLAY_CONCURRENCY = 10;
+const EDGE_OVERLAY_MAX_OPERATIONS = 2000;
+const EDGE_OVERLAY_CONCURRENCY = 30;
 
 export function isEdgeOverlayMode(env) {
     return env?.EDGEONE_RUNTIME === '1';
@@ -495,6 +495,7 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
             prefix: OPERATION_KEY_PREFIX,
             limit: KV_LIST_LIMIT,
             cursor,
+            keysOnly: true,
         });
         for (const item of response.keys || []) {
             const name = item.name;
@@ -1459,7 +1460,8 @@ async function getAllPendingOperations(context, lastOperationId = null) {
             const response = await db.list({
                 prefix: OPERATION_KEY_PREFIX,
                 limit: KV_LIST_LIMIT,
-                cursor: cursor
+                cursor: cursor,
+                keysOnly: true,
             });
             
             for (const item of response.keys) {
@@ -1728,7 +1730,8 @@ export async function deleteAllOperations(context) {
             const response = await db.list({
                 prefix: OPERATION_KEY_PREFIX,
                 limit: KV_LIST_LIMIT,
-                cursor: cursor
+                cursor: cursor,
+                keysOnly: true,
             });
             
             for (const item of response.keys) {

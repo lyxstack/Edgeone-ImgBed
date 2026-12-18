@@ -269,20 +269,26 @@ export class EdgeKVNamespace {
 
     // Cloudflare KV 的 list 会带回每个 key 的 metadata（业务层「重建索引」「导出数据」依赖它），
     // EdgeOne KV 的 list 只有 key，所以这里按 _m_ 前缀并发补读一次 metadata。
-    const keys = await Promise.all(
-      names.map(async (name) => {
-        const metaText = await safeGet(this.raw, META_PREFIX + name, 'text');
-        let metadata = null;
-        if (metaText) {
-          try {
-            metadata = JSON.parse(metaText);
-          } catch {
-            metadata = null;
-          }
-        }
-        return { name: decodeKey(name), metadata };
-      })
-    );
+    // keysOnly=true 时跳过 metadata 补读（索引操作日志等只关心 key 名），避免上千次额外 KV 读取导致函数超时。
+    let keys;
+    if (options && options.keysOnly === true) {
+        keys = names.map((name) => ({ name: decodeKey(name), metadata: null }));
+    } else {
+        keys = await Promise.all(
+            names.map(async (name) => {
+                const metaText = await safeGet(this.raw, META_PREFIX + name, 'text');
+                let metadata = null;
+                if (metaText) {
+                    try {
+                        metadata = JSON.parse(metaText);
+                    } catch {
+                        metadata = null;
+                    }
+                }
+                return { name: decodeKey(name), metadata };
+            })
+        );
+    }
 
     return {
       keys,
