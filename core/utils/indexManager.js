@@ -683,15 +683,6 @@ async function loadEffectiveIndex(context) {
         let base = await getIndex(context);
         if (base.success === false) return base;
         try {
-            // 挂起操作过多时先合并一批进快照，避免单次请求叠加数百条操作导致函数超时/被运行时终止
-            const pendingNames = await listPendingOperationNames(context, base.lastOperationId || null);
-            if (pendingNames.length > EDGE_AUTO_MERGE_THRESHOLD) {
-                const merged = await mergePendingOperationsBatch(context, { limit: EDGE_MERGE_BATCH_LIMIT });
-                if (merged.success) {
-                    base = await getIndex(context);
-                    if (base.success === false) return base;
-                }
-            }
             const pending = await getAllPendingOperationsForOverlay(context, base.lastOperationId || null);
             if (pending.operations.length > 0) {
                 const applied = applyOperationsToIndexInMemory(base, pending.operations);
