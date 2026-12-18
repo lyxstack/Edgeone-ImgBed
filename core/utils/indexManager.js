@@ -689,6 +689,7 @@ async function loadEffectiveIndex(context) {
             // 挂起操作过多时先把一小批合并进快照，避免长时间只叠加不落盘导致新图在后台列表缺失。
             // 每轮只合并 20 条且最多 1 轮：合并 + 索引读取共用同一请求预算，处理过多会触发 545；
             // 剩余操作由后续列表/统计请求继续消化，期间仍通过内存叠加保证读取结果最新。
+            const pendingNames = await listPendingOperationNames(context, base.lastOperationId || null);
             if (pendingNames.length > EDGE_AUTO_MERGE_THRESHOLD) {
                 const merged = await mergePendingOperationsBatch(context, { limit: EDGE_AUTO_MERGE_BATCH, baseIndex: base });
                 if (merged.success) base = merged.index;
