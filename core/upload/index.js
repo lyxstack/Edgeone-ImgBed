@@ -523,15 +523,13 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
         return await uploadLargeFileToTelegram(context, file, fullId, metadata, fileName, fileType, returnLink, tgBotToken, tgChatId, tgChannel);
     }
 
-    // 由于TG会把gif后缀的文件转为视频，所以需要修改后缀名绕过限制
-    if (fileExt === 'gif') {
-        const newFileName = fileName.replace(/\.gif$/i, '.jpeg');
-        const newFile = new File([formdata.get('file')], newFileName, { type: fileType });
-        formdata.set('file', newFile);
-    } else if (fileExt === 'webp') {
-        const newFileName = fileName.replace(/\.webp$/i, '.jpeg');
-        const newFile = new File([formdata.get('file')], newFileName, { type: fileType });
-        formdata.set('file', newFile);
+    // 由于TG会把gif/webp后缀的文件转为视频或拒收，发送时把文件名后缀改为 .jpeg 绕过限制。
+    // 注意：不能在这里 new File(...) 重建 FormData 文件——EdgeOne 边缘运行时不提供 File 构造器，
+    // 会直接抛 ReferenceError 导致接口返回 545（gif/webp 上传失败的原因）。
+    // sendFile 支持单独传入发送文件名，底层手工拼 multipart 时使用该名字即可。
+    let sendFileName = fileName;
+    if (fileExt === 'gif' || fileExt === 'webp') {
+        sendFileName = fileName.replace(/\.(gif|webp)$/i, '.jpeg');
     }
 
     // 选择对应的发送接口
@@ -564,7 +562,7 @@ async function uploadFileToTelegram(context, fullId, metadata, fileExt, fileName
     let res = createResponse('upload error, check your environment params about telegram channel!', { status: 400 });
     try {
         let stageStart = Date.now();
-        const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type);
+        const response = await telegramAPI.sendFile(formdata.get('file'), tgChatId, sendFunction.url, sendFunction.type, '', sendFileName);
         addTiming(context, 'tg-send', stageStart);
         const fileInfo = telegramAPI.getFileInfo(response);
         const id = fileInfo.file_id;
