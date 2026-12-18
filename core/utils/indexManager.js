@@ -2391,11 +2391,16 @@ export async function getIndexStorageStats(context) {
         const metadata = JSON.parse(metadataStr);
         
         // 检查各个分块的存在情况
+        const edgeRuntime = env?.EDGEONE_RUNTIME === '1';
+        const readOpts = edgeRuntime ? { onlyData: true } : undefined;
+        const chunkPrefix = metadata.generation
+            ? `${INDEX_KEY}_g${metadata.generation}_`
+            : `${INDEX_KEY}_`;
         const chunkChecks = [];
         for (let chunkId = 0; chunkId < metadata.chunkCount; chunkId++) {
-            const chunkKey = `${INDEX_KEY}_${chunkId}`;
+            const chunkKey = `${chunkPrefix}${chunkId}`;
             chunkChecks.push(
-                db.get(chunkKey).then(data => ({
+                db.get(chunkKey, readOpts).then(data => ({
                     chunkId,
                     exists: !!data,
                     size: data ? data.length : 0

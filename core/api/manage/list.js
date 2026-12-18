@@ -133,87 +133,10 @@ export async function handle(context) {
 
         // EdgeOne 运行时：分批把挂起操作合并进索引快照（避免一次叠加过多导致 545）
         if (action === 'merge-batch') {
-            const limit = parseInt(url.searchParams.get('limit'), 10) || 150;
-            const res = await mergePendingOperationsBatch(context, { limit });
+            const limit = parseInt(url.searchParams.get('limit'), 10) || 60;
+            const result = await mergePendingOperationsBatch(context, { limit });
+            const { index: _index, ...res } = result;
             return new Response(JSON.stringify(res), {
-                headers: { "Content-Type": "application/json", ...corsHeaders }
-            });
-        }
-
-        // 临时诊断：分段测量索引读取耗时（排查 545 后移除）
-        if (action === 'dbg') {
-            const db = getDatabase(context.env);
-            const mode = url.searchParams.get('mode') || 'seq';
-            if (mode === 'ops') {
-                const kv = context.env.img_url;
-                const raw = kv.raw || kv;
-                const s = Date.now();
-                const all = [];
-                let cursor;
-                let pages = 0;
-                while (pages < 200) {
-                    const r = await raw.list({ prefix: 'manage_0040xindex_0040xoperation_u', limit: 256, ...(cursor ? { cursor } : {}) });
-                    for (const k of (r.keys || [])) all.push(k.key);
-                    pages++;
-                    if (r.complete !== false || !r.cursor) break;
-                    cursor = r.cursor;
-                }
-                all.sort();
-                const sampleKeys = [all[0], all[Math.floor(all.length / 2)], all[all.length - 1]].filter(Boolean);
-                const samples = [];
-                for (const k of sampleKeys) {
-                    const op = await db.get(k.slice(0));
-                    let parsed = null;
-                    try { parsed = JSON.parse(op); } catch (e) {}
-                    samples.push({ k, type: parsed?.type, ts: parsed?.timestamp, dataId: parsed?.data?.id || parsed?.data?.fileId || null });
-                }
-                return new Response(JSON.stringify({ t: Date.now() - s, count: all.length, pages, first: all[0], last: all[all.length - 1], samples }), {
-                    headers: { "Content-Type": "application/json", ...corsHeaders }
-                });
-            }
-            if (mode === 'eff') {
-                const s = Date.now();
-                const idx = await readIndex(context, { count: 1 });
-                return new Response(JSON.stringify({ t: Date.now() - s, success: idx.success, totalCount: idx.totalCount, returned: idx.files?.length, sample: idx.files?.[0]?.id }), {
-                    headers: { "Content-Type": "application/json", ...corsHeaders }
-                });
-            }
-            const n = parseInt(url.searchParams.get('n'), 10) || 2;
-            const t0 = Date.now();
-            const metaStr = await db.get('manage@index@meta');
-            const tMeta = Date.now() - t0;
-            const meta = metaStr ? JSON.parse(metaStr) : null;
-            const total = meta?.chunkCount || 0;
-            const rows = [];
-            if (mode === 'seq') {
-                for (let i = 0; i < Math.min(n, total); i++) {
-                    const s = Date.now();
-                    const str = await db.get('manage@index_' + i);
-                    const tGet = Date.now() - s;
-                    const p = Date.now();
-                    let len = 0;
-                    try { len = JSON.parse(str).length; } catch (e) { len = -1; }
-                    rows.push({ i, tGet, tParse: Date.now() - p, bytes: str ? str.length : 0, len });
-                }
-            } else {
-                const s = Date.now();
-                const list = [];
-                for (let i = 0; i < total; i++) list.push(i);
-                const results = await Promise.all(list.map(async (i) => {
-                    const ss = Date.now();
-                    const str = await db.get('manage@index_' + i);
-                    return { i, tGet: Date.now() - ss, bytes: str ? str.length : 0, str };
-                }));
-                const tAllGet = Date.now() - s;
-                const p = Date.now();
-                let totalLen = 0;
-                for (const r of results) {
-                    try { totalLen += JSON.parse(r.str).length; } catch (e) {}
-                    delete r.str;
-                }
-                rows.push({ tAllGet, tAllParse: Date.now() - p, totalLen, chunks: results.map(r => ({ i: r.i, tGet: r.tGet, bytes: r.bytes })) });
-            }
-            return new Response(JSON.stringify({ mode, tMeta, metaTotal: meta?.totalCount, chunkCount: total, totalMs: Date.now() - t0, rows }), {
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
         }
