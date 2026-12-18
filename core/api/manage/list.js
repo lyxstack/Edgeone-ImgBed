@@ -113,8 +113,26 @@ export async function handle(context) {
                 const kv = context.env.img_url;
                 const raw = kv.raw || kv;
                 const s = Date.now();
-                const r = await raw.list({ prefix: 'manage_0040xindex_0040xoperation_u', limit: 256 });
-                return new Response(JSON.stringify({ t: Date.now() - s, count: (r.keys || []).length, complete: r.complete, cursor: r.cursor || null, sample: (r.keys || []).slice(0, 5) }), {
+                const all = [];
+                let cursor;
+                let pages = 0;
+                while (pages < 200) {
+                    const r = await raw.list({ prefix: 'manage_0040xindex_0040xoperation_u', limit: 256, ...(cursor ? { cursor } : {}) });
+                    for (const k of (r.keys || [])) all.push(k.key);
+                    pages++;
+                    if (r.complete !== false || !r.cursor) break;
+                    cursor = r.cursor;
+                }
+                all.sort();
+                const sampleKeys = [all[0], all[Math.floor(all.length / 2)], all[all.length - 1]].filter(Boolean);
+                const samples = [];
+                for (const k of sampleKeys) {
+                    const op = await db.get(k.slice(0));
+                    let parsed = null;
+                    try { parsed = JSON.parse(op); } catch (e) {}
+                    samples.push({ k, type: parsed?.type, ts: parsed?.timestamp, dataId: parsed?.data?.id || parsed?.data?.fileId || null });
+                }
+                return new Response(JSON.stringify({ t: Date.now() - s, count: all.length, pages, first: all[0], last: all[all.length - 1], samples }), {
                     headers: { "Content-Type": "application/json", ...corsHeaders }
                 });
             }
