@@ -475,10 +475,10 @@ export async function mergeOperationsToIndex(context, options = {}) {
  *   - 读索引时把挂起的原子操作在内存里叠加到最近一次快照上，不落盘；
  *   - 快照压缩由维护动作（/api/manage/list?action=merge-operations）显式触发。
  */
-const EDGE_OVERLAY_MAX_OPERATIONS = 30;
-const EDGE_OVERLAY_CONCURRENCY = 15;
-const EDGE_AUTO_MERGE_THRESHOLD = 20;
-const EDGE_MERGE_BATCH_LIMIT = 25;
+const EDGE_OVERLAY_MAX_OPERATIONS = 50;
+const EDGE_OVERLAY_CONCURRENCY = 25;
+const EDGE_AUTO_MERGE_THRESHOLD = 25;
+const EDGE_MERGE_BATCH_LIMIT = 60;
 // EdgeOne 单次请求的 KV 子请求数有限（约 100），索引分块保持约 600KB 的小块
 const EDGE_INDEX_CHUNK_SIZE = 1500;
 
@@ -564,10 +564,9 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
 export async function mergePendingOperationsBatch(context, options = {}) {
     const edgeMode = isEdgeOverlayMode(context.env);
     const requested = Number(options.limit) || EDGE_MERGE_BATCH_LIMIT;
-    // EdgeOne 单次请求子请求预算有限，批大小最多 30（读取+写回索引+删除各占一次 KV 操作）
-    const limit = Math.max(1, Math.min(requested, edgeMode ? 30 : 200));
+    const limit = Math.max(1, Math.min(requested, edgeMode ? 100 : 200));
     const db = getDatabase(context.env);
-    const currentIndex = await getIndex(context);
+    const currentIndex = options.baseIndex || await getIndex(context);
     if (currentIndex.success === false) {
         return { success: false, error: 'Failed to get current index' };
     }
@@ -632,6 +631,7 @@ export async function mergePendingOperationsBatch(context, options = {}) {
         remaining: Math.max(0, allNames.length - processed),
         totalPending: allNames.length,
         lastOperationId: lastId,
+        index: currentIndex,
     };
 }
 
@@ -683,6 +683,15 @@ async function loadEffectiveIndex(context) {
         let base = await getIndex(context);
         if (base.success === false) return base;
         try {
+            // 挂起操作过多时先把一批合并进快照，避免长时间只叠加不落盘导致新图在后台列表缺失
+            for (let round = 0; round < 2; round += 1) {
+                const pendingNames = await listPendingOperationNames(context, base.lastOperationId || null);
+                if (pendingNames.length <= EDGE_AUTO_MERGE_THRESHOLD) break;
+                const merged = await mergePendingOperationsBatch(context, { limit: EDGE_MERGE_BATCH_LIMIT, baseIndex: base });
+                if (!merged.success) break;
+                base = merged.index;
+                if (merged.remaining <= EDGE_AUTO_MERGE_THRESHOLD) break;
+            }
             const pending = await getAllPendingOperationsForOverlay(context, base.lastOperationId || null);
             if (pending.operations.length > 0) {
                 const applied = applyOperationsToIndexInMemory(base, pending.operations);
@@ -2159,17 +2168,27 @@ async function saveChunkedIndex(context, index) {
 
             const generation = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
             const newPrefix = `${INDEX_KEY}_g${generation}_`;
-            for (let i = 0; i < chunkCount; i += 1) {
-                const chunk = files.slice(i * chunkSize, (i + 1) * chunkSize);
-                const chunkStr = JSON.stringify(chunk);
-                await db.put(`${newPrefix}${i}`, chunkStr);
-            }
+            // 小并发顺序写入新 generation 分块：既控制内存峰值（不一次性 stringify 所有分块），又缩短总耗时
+            const WRITE_CONCURRENCY = 4;
+            let nextChunk = 0;
+            const writeWorker = async () => {
+                while (true) {
+                    const i = nextChunk;
+                    nextChunk += 1;
+                    if (i >= chunkCount) break;
+                    const chunk = files.slice(i * chunkSize, (i + 1) * chunkSize);
+                    await db.put(`${newPrefix}${i}`, JSON.stringify(chunk));
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(WRITE_CONCURRENCY, chunkCount) }, () => writeWorker()));
             await db.put(INDEX_META_KEY, JSON.stringify({ ...metadata, generation }));
             // 元数据已指向新 generation，旧分块删除失败不影响正确性
-            for (let i = 0; i < oldChunkCount; i += 1) {
-                try {
-                    await db.delete(`${oldChunkPrefix}${i}`, { onlyData: true });
-                } catch { /* ignore */ }
+            for (let i = 0; i < oldChunkCount; i += 4) {
+                await Promise.all(
+                    Array.from({ length: Math.min(4, oldChunkCount - i) }, (_, k) =>
+                        db.delete(`${oldChunkPrefix}${i + k}`, { onlyData: true }).catch(() => {})
+                    )
+                );
             }
             console.log(`Saved edge chunked index gen=${generation}: ${chunkCount} chunks, ${files.length} files`);
             return true;
