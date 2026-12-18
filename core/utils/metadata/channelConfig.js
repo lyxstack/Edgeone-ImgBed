@@ -3,6 +3,7 @@
  * 负责从当前上传配置中定位历史文件 metadata 对应的渠道配置
  */
 import { getUploadConfig } from '../../api/manage/sysConfig/upload.js';
+import { cachedConfigJson } from '../configCache.js';
 
 // 旧 metadata 中可能保存过渠道身份字段，按强匹配到弱匹配依次尝试
 const CHANNEL_IDENTITY_RULES = {
@@ -71,11 +72,18 @@ const BOOLEAN_IDENTITY_FIELDS = new Set([
 /* ========== 主要函数 ========== */
 
 // 加载上传渠道配置，失败时返回 null 并记录上下文
+// 图片/文件读取每个请求都要解析渠道凭据：与 fetchUploadConfig 共用实例内短缓存，
+// 避免每张图片多打一次 KV；偶发 KV 读取失败时重试一次，防止凭据缺失后回退直连 api.telegram.org。
 export async function loadChannelConfig(db, env, logContext = 'channel config') {
+  try {
+    return await cachedConfigJson('sysconfig:upload', () => getUploadConfig(db, env), 10000);
+  } catch (error) {
+    console.warn(`Failed to load upload config for ${logContext}:`, error.message);
+  }
   try {
     return await getUploadConfig(db, env);
   } catch (error) {
-    console.warn(`Failed to load upload config for ${logContext}:`, error.message);
+    console.warn(`Retry to load upload config for ${logContext} failed:`, error.message);
     return null;
   }
 }

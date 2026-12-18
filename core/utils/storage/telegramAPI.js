@@ -10,6 +10,7 @@ export class TelegramAPI {
         const apiDomain = proxyUrl ? `https://${proxyUrl}` : 'https://api.telegram.org';
         this.baseURL = `${apiDomain}/bot${this.botToken}`;
         this.fileDomain = proxyUrl ? `https://${proxyUrl}` : 'https://api.telegram.org';
+        this.lastFilePathError = '';
         this.defaultHeaders = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0"
         };
@@ -115,29 +116,56 @@ export class TelegramAPI {
 
     /**
      * 获取文件路径
+     * Telegram 的 getFile 偶发超时/5xx（尤其是经中转时），图片访问对延迟敏感，
+     * 这里对瞬时错误做最多 2 次重试；400（file_id 与当前 bot 不匹配/文件已删除）属于永久错误不重试。
+     * 失败原因记录在 this.lastFilePathError，供调用方诊断。
      * @param {string} fileId - 文件ID
      * @returns {Promise<string|null>} 文件路径或null
      */
-    async getFilePath(fileId, { signal } = {}) {
-        try {
-            const url = `${this.baseURL}/getFile?file_id=${encodeURIComponent(fileId)}`;
-            const response = await fetch(url, {
-                method: 'GET',
-                headers: this.defaultHeaders,
-                signal,
-            });
+    async getFilePath(fileId, { signal, retries = 2 } = {}) {
+        this.lastFilePathError = '';
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        for (let attempt = 0; attempt <= retries; attempt += 1) {
+            if (attempt > 0) await sleep(150 * attempt);
+            try {
+                const url = `${this.baseURL}/getFile?file_id=${encodeURIComponent(fileId)}`;
+                const response = await fetch(url, {
+                    method: 'GET',
+                    headers: this.defaultHeaders,
+                    signal,
+                });
 
-            const responseData = await response.json();
-            if (responseData.ok) {
-                return responseData.result.file_path;
-            } else {
-                return null;
+                const text = await response.text();
+                let responseData = null;
+                try {
+                    responseData = JSON.parse(text);
+                } catch {
+                    responseData = null;
+                }
+                if (responseData && responseData.ok) {
+                    this.lastFilePathError = '';
+                    return responseData.result?.file_path || null;
+                }
+                if (responseData) {
+                    const code = Number(responseData.error_code) || response.status;
+                    this.lastFilePathError = `${code} ${responseData.description || ''}`.trim();
+                    // 400：wrong file_id（bot 不匹配）等永久性错误，重试没有意义
+                    if (code === 400) break;
+                    // 429：Telegram 限流，等 retry_after 后再试
+                    if (code === 429) {
+                        const waitSec = Math.min(Number(responseData.parameters?.retry_after) || 1, 2);
+                        await sleep(waitSec * 1000);
+                    }
+                } else {
+                    this.lastFilePathError = `HTTP ${response.status} non-JSON: ${text.slice(0, 100)}`;
+                }
+            } catch (error) {
+                if (signal) throw error;
+                this.lastFilePathError = String(error?.message || error);
             }
-        } catch (error) {
-            if (signal) throw error;
-            console.error('Error getting file path:', error.message);
-            return null;
         }
+        console.error('Error getting file path:', this.lastFilePathError);
+        return null;
     }
 
     /**

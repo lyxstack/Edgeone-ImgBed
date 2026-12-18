@@ -221,12 +221,16 @@ async function serveFileContent(context, db, imgRecord, fileId, encodedFileName,
 
         // 获取TG图片真实地址（支持代理域名）
         const tgCredentials = await resolveTelegramCredentials(db, env, imgRecord.metadata);
+        if (!tgCredentials?.botToken) {
+            // 找不到记录对应的渠道配置时，不能带着空 token 直连 api.telegram.org（必然失败且耗时数秒）
+            return new Response(`Error: Telegram channel config not found for ${imgRecord.metadata?.ChannelName || 'unknown'}`, { status: 500 });
+        }
         const TgBotToken = tgCredentials.botToken;
         const TgProxyUrl = tgCredentials.proxyUrl || '';
         const tgApi = new TelegramAPI(TgBotToken, TgProxyUrl);
         const filePath = await tgApi.getFilePath(TgFileID);
         if (filePath === null) {
-            return new Response('Error: Failed to fetch image path', { status: 500 });
+            return new Response(`Error: Failed to fetch image path (${tgApi.lastFilePathError || 'unknown'})`, { status: 500 });
         }
         // 使用代理域名或官方域名
         const fileDomain = TgProxyUrl ? `https://${TgProxyUrl}` : 'https://api.telegram.org';
