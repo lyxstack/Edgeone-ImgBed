@@ -212,7 +212,7 @@ function unauthorizedAdminPreviewResponse() {
 }
 
 export async function return404(url) {
-    const Img404 = await fetch(url.origin + "/static/media/404.png");
+    const Img404 = await fetch(url.origin + "/static/media/404.jpg");
     if (!Img404.ok) {
         return new Response('Error: Image Not Found',
             {
@@ -226,7 +226,7 @@ export async function return404(url) {
         return new Response(Img404.body, {
             status: 404,
             headers: {
-                "Content-Type": "image/png",
+                "Content-Type": "image/jpeg",
                 "Content-Disposition": "inline",
                 "Cache-Control": "public, max-age=86400",
             },
@@ -235,7 +235,7 @@ export async function return404(url) {
 }
 
 export async function returnBlockImg(url) {
-    const blockImg = await fetch(url.origin + "/static/media/BlockImg.png");
+    const blockImg = await fetch(url.origin + "/static/media/BlockImg.jpg");
     if (!blockImg.ok) {
         return new Response(null, {
             status: 302,
@@ -248,7 +248,7 @@ export async function returnBlockImg(url) {
         return new Response(blockImg.body, {
             status: 403,
             headers: {
-                "Content-Type": "image/png",
+                "Content-Type": "image/jpeg",
                 "Content-Disposition": "inline",
                 "Cache-Control": "public, max-age=86400",
             },
@@ -257,7 +257,7 @@ export async function returnBlockImg(url) {
 }
 
 export async function returnWhiteListImg(url) {
-    const WhiteListImg = await fetch(url.origin + "/static/media/WhiteListOn.png");
+    const WhiteListImg = await fetch(url.origin + "/static/media/WhiteListOn.jpg");
     if (!WhiteListImg.ok) {
         return new Response(null, {
             status: 302,
@@ -270,7 +270,7 @@ export async function returnWhiteListImg(url) {
         return new Response(WhiteListImg.body, {
             status: 403,
             headers: {
-                "Content-Type": "image/png",
+                "Content-Type": "image/jpeg",
                 "Content-Disposition": "inline",
                 "Cache-Control": "public, max-age=86400",
             },
