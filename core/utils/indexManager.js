@@ -475,10 +475,12 @@ export async function mergeOperationsToIndex(context, options = {}) {
  *   - 读索引时把挂起的原子操作在内存里叠加到最近一次快照上，不落盘；
  *   - 快照压缩由维护动作（/api/manage/list?action=merge-operations）显式触发。
  */
-const EDGE_OVERLAY_MAX_OPERATIONS = 200;
-const EDGE_OVERLAY_CONCURRENCY = 25;
-const EDGE_AUTO_MERGE_THRESHOLD = 60;
-const EDGE_MERGE_BATCH_LIMIT = 150;
+const EDGE_OVERLAY_MAX_OPERATIONS = 30;
+const EDGE_OVERLAY_CONCURRENCY = 15;
+const EDGE_AUTO_MERGE_THRESHOLD = 20;
+const EDGE_MERGE_BATCH_LIMIT = 25;
+// EdgeOne 单次请求的 KV 子请求数有限（约 100），索引分块保持约 600KB 的小块
+const EDGE_INDEX_CHUNK_SIZE = 1500;
 
 export function isEdgeOverlayMode(env) {
     return env?.EDGEONE_RUNTIME === '1';
@@ -560,7 +562,10 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
  * 分批执行（默认每批 150 条）以保证单次请求的 KV 子请求数在安全范围内。
  */
 export async function mergePendingOperationsBatch(context, options = {}) {
-    const limit = Math.max(1, Math.min(Number(options.limit) || EDGE_MERGE_BATCH_LIMIT, 200));
+    const edgeMode = isEdgeOverlayMode(context.env);
+    const requested = Number(options.limit) || EDGE_MERGE_BATCH_LIMIT;
+    // EdgeOne 单次请求子请求预算有限，批大小最多 30（读取+写回索引+删除各占一次 KV 操作）
+    const limit = Math.max(1, Math.min(requested, edgeMode ? 30 : 200));
     const db = getDatabase(context.env);
     const currentIndex = await getIndex(context);
     if (currentIndex.success === false) {
@@ -2113,7 +2118,7 @@ async function promiseLimit(tasks, concurrency = BATCH_SIZE) {
 async function saveChunkedIndex(context, index) {
     const { env } = context;
     const db = getDatabase(env);
-    const chunkSize = getIndexChunkSize(env);
+    const chunkSize = env?.EDGEONE_RUNTIME === '1' ? EDGE_INDEX_CHUNK_SIZE : getIndexChunkSize(env);
     
     try {
         const files = index.files || [];
@@ -2184,8 +2189,8 @@ async function loadChunkedIndex(context) {
     const db = getDatabase(env);
 
     try {
-        // 首先获取元数据
-        const metadataStr = await db.get(INDEX_META_KEY);
+        // 索引元数据与分块都不带 TTL，读取时跳过 TTL 键可省一半 KV 子请求
+        const metadataStr = await db.get(INDEX_META_KEY, { onlyData: true });
         if (!metadataStr) {
             throw new Error('Index metadata not found');
         }
@@ -2198,7 +2203,7 @@ async function loadChunkedIndex(context) {
         for (let chunkId = 0; chunkId < metadata.chunkCount; chunkId++) {
             const chunkKey = `${INDEX_KEY}_${chunkId}`;
             loadPromises.push(
-                db.get(chunkKey).then(chunkStr => {
+                db.get(chunkKey, { onlyData: true }).then(chunkStr => {
                     if (chunkStr) {
                         return JSON.parse(chunkStr);
                     }

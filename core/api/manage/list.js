@@ -105,6 +105,32 @@ export async function handle(context) {
             });
         }
 
+        // 维护：分批清空索引操作日志（索引已由外部按实时记录重建后使用）
+        if (action === 'purge-ops') {
+            const db = getDatabase(context.env);
+            const prefix = 'manage@index@operation_';
+            const names = [];
+            let cursor = null;
+            while (true) {
+                const listed = await db.list({ prefix, limit: 1000, cursor, keysOnly: true });
+                for (const item of listed.keys || []) {
+                    if (item.name && item.name.startsWith(prefix)) names.push(item.name);
+                }
+                const next = listed.cursor;
+                if (!next || next === cursor || listed.list_complete !== false) break;
+                cursor = next;
+            }
+            const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit'), 10) || 80, 1), 90);
+            const batch = names.slice(0, limit);
+            const CONC = 20;
+            for (let i = 0; i < batch.length; i += CONC) {
+                await Promise.all(batch.slice(i, i + CONC).map(name => db.delete(name, { onlyData: true }).catch(() => {})));
+            }
+            return new Response(JSON.stringify({ success: true, total: names.length, deleted: batch.length, remaining: names.length - batch.length }), {
+                headers: { "Content-Type": "application/json", ...corsHeaders }
+            });
+        }
+
         // EdgeOne 运行时：分批把挂起操作合并进索引快照（避免一次叠加过多导致 545）
         if (action === 'merge-batch') {
             const limit = parseInt(url.searchParams.get('limit'), 10) || 150;
