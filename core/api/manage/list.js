@@ -133,7 +133,7 @@ export async function handle(context) {
 
         // EdgeOne 运行时：分批把挂起操作合并进索引快照（避免一次叠加过多导致 545）
         if (action === 'merge-batch') {
-            const limit = parseInt(url.searchParams.get('limit'), 10) || 60;
+            const limit = parseInt(url.searchParams.get('limit'), 10) || 25;
             const result = await mergePendingOperationsBatch(context, { limit });
             const { index: _index, ...res } = result;
             return new Response(JSON.stringify(res), {

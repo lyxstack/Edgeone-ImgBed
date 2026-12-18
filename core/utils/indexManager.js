@@ -478,7 +478,10 @@ export async function mergeOperationsToIndex(context, options = {}) {
 const EDGE_OVERLAY_MAX_OPERATIONS = 50;
 const EDGE_OVERLAY_CONCURRENCY = 25;
 const EDGE_AUTO_MERGE_THRESHOLD = 25;
-const EDGE_MERGE_BATCH_LIMIT = 60;
+// 列表读取内的自动合并每轮只处理 20 条（实测单次合并 >35 条或与索引读取叠加时易触发 EdgeOne 545 资源超限）
+const EDGE_AUTO_MERGE_BATCH = 20;
+const EDGE_MERGE_BATCH_LIMIT = 25;
+const EDGE_MERGE_BATCH_MAX = 30;
 // EdgeOne 单次请求的 KV 子请求数有限（约 100），索引分块保持约 600KB 的小块
 const EDGE_INDEX_CHUNK_SIZE = 1500;
 
@@ -564,7 +567,7 @@ async function getAllPendingOperationsForOverlay(context, lastOperationId = null
 export async function mergePendingOperationsBatch(context, options = {}) {
     const edgeMode = isEdgeOverlayMode(context.env);
     const requested = Number(options.limit) || EDGE_MERGE_BATCH_LIMIT;
-    const limit = Math.max(1, Math.min(requested, edgeMode ? 100 : 200));
+    const limit = Math.max(1, Math.min(requested, edgeMode ? EDGE_MERGE_BATCH_MAX : 200));
     const db = getDatabase(context.env);
     const currentIndex = options.baseIndex || await getIndex(context);
     if (currentIndex.success === false) {
@@ -683,14 +686,12 @@ async function loadEffectiveIndex(context) {
         let base = await getIndex(context);
         if (base.success === false) return base;
         try {
-            // 挂起操作过多时先把一批合并进快照，避免长时间只叠加不落盘导致新图在后台列表缺失
-            for (let round = 0; round < 2; round += 1) {
-                const pendingNames = await listPendingOperationNames(context, base.lastOperationId || null);
-                if (pendingNames.length <= EDGE_AUTO_MERGE_THRESHOLD) break;
-                const merged = await mergePendingOperationsBatch(context, { limit: EDGE_MERGE_BATCH_LIMIT, baseIndex: base });
-                if (!merged.success) break;
-                base = merged.index;
-                if (merged.remaining <= EDGE_AUTO_MERGE_THRESHOLD) break;
+            // 挂起操作过多时先把一小批合并进快照，避免长时间只叠加不落盘导致新图在后台列表缺失。
+            // 每轮只合并 20 条且最多 1 轮：合并 + 索引读取共用同一请求预算，处理过多会触发 545；
+            // 剩余操作由后续列表/统计请求继续消化，期间仍通过内存叠加保证读取结果最新。
+            if (pendingNames.length > EDGE_AUTO_MERGE_THRESHOLD) {
+                const merged = await mergePendingOperationsBatch(context, { limit: EDGE_AUTO_MERGE_BATCH, baseIndex: base });
+                if (merged.success) base = merged.index;
             }
             const pending = await getAllPendingOperationsForOverlay(context, base.lastOperationId || null);
             if (pending.operations.length > 0) {
